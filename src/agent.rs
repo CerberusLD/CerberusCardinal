@@ -118,12 +118,15 @@ fn today() -> String {
 }
 
 const TOOLS: &[(&str, &str, &[(&str, &str)])] = &[
+    ("list_dir", "List the files in a folder (with sizes). Start here when exploring a project.", &[("path", "folder path, '.' for the working directory")]),
+    ("read_file", "Read a text file. Always read a file before changing, fixing or explaining it.", &[("path", "file path")]),
+    ("search_files", "Search for a text or regular expression in all files under a folder (like grep -rn). Returns matching lines with file and line number.", &[("pattern", "text or regex to search for"), ("path", "folder or file to search, '.' for the working directory")]),
+    ("write_file", "Create a file or replace it completely with the given content. Use it for new files and for rewrites. The content must be the COMPLETE file: never use placeholders like '...' or '// rest of the code'.", &[("path", "file path"), ("content", "complete text content of the file")]),
+    ("edit_file", "Replace one exact fragment of an existing file with new text. Best for small changes. old_text must be copied exactly from read_file output (same spaces and line breaks) and appear only once in the file.", &[("path", "file path"), ("old_text", "exact text currently in the file"), ("new_text", "text that replaces it")]),
+    ("check_file", "Check a file for errors after writing it: syntax of Python, JavaScript, JSON and shell scripts; for HTML, the JavaScript inside <script> tags and missing local files (images, sounds, scripts, styles) it references.", &[("path", "file path")]),
+    ("run_command", "Run a bash command in the working directory: git, builds, tests, running scripts, installing, moving files. Read-only and build/test commands run without asking; others may ask the user for confirmation.", &[("command", "bash command line")]),
     ("web_search", "Search the internet. Returns titles, URLs and snippets.", &[("query", "search terms")]),
     ("fetch_url", "Download a web page and return its readable text.", &[("url", "full URL starting with http:// or https://")]),
-    ("read_file", "Read a text file. Use it to inspect source code and configuration before changing or explaining it.", &[("path", "file path")]),
-    ("write_file", "Create or overwrite a text file with the given full content. Use it to implement code changes.", &[("path", "file path"), ("content", "full text content of the file")]),
-    ("list_dir", "List the files in a folder. Start here when exploring an unfamiliar project.", &[("path", "folder path, '.' for the working directory")]),
-    ("run_command", "Run any bash command in the working directory: git, grep, find, builds, tests, scripts. Read-only and build/test commands run without asking; other commands may ask for confirmation.", &[("command", "bash command line")]),
 ];
 
 /// Formato de llamada a herramientas que espera cada familia de modelos.
@@ -131,31 +134,64 @@ const TOOLS: &[(&str, &str, &[(&str, &str)])] = &[
 enum Style {
     /// `<tool_call>{json}</tool_call>`; respuesta en un turno de usuario `<tool_response>` (Qwen, Hermes...)
     Hermes,
+    /// `<tool_call><function=nombre><parameter=k>valor</parameter></function></tool_call>` (Qwen3.5, Qwen3-Coder)
+    Xml,
     /// `<ifm|tool_calls><ifm|tool_call>nombre <ifm|arg_key>..</ifm|arg_key><ifm|arg_value>..</ifm|arg_value>`; respuesta con rol `tool`
     Ifm,
+}
+
+/// Marca con la que el modelo declara terminado un objetivo (/goal).
+const GOAL_DONE: &str = "GOAL COMPLETE";
+
+/// Vista rapida de la carpeta de trabajo para el prompt de sistema.
+fn workspace_snapshot() -> String {
+    let Ok(rd) = std::fs::read_dir(".") else { return "(no se puede leer la carpeta)".into() };
+    let mut v: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name() != ".git")
+        .map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            match e.metadata() {
+                Ok(m) if m.is_dir() => format!("{n}/"),
+                Ok(m) => format!("{n} ({} bytes)", m.len()),
+                Err(_) => n,
+            }
+        })
+        .collect();
+    v.sort();
+    let total = v.len();
+    v.truncate(60);
+    let mut s = if v.is_empty() { "(empty folder)".to_string() } else { v.join("\n") };
+    if total > 60 {
+        s += &format!("\n... and {} more", total - 60);
+    }
+    if std::path::Path::new(".git").exists() {
+        s += "\n(this folder is a git repository)";
+    }
+    s
 }
 
 fn intro(extra: Option<&str>, goal: Option<&str>) -> String {
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| ".".into());
     let mut s = format!(
-        "You are Cardinal, an autonomous software-engineering agent running locally on the user's Linux computer. You can search the internet, read web pages, inspect and edit files, and run shell commands.\n\
+        "You are Cardinal, an autonomous software-engineering agent running on the user's Linux computer. You have tools to list, read, search, write, edit and check files, run shell commands, search the internet and read web pages.\n\
          Current date: {}. Working directory: {cwd}.\n\
-         \n# How you work\n\
-         - Act instead of guessing. When the task depends on the codebase, the system or current information, find out with a tool; do not stop at advice when you can do the work.\n\
-         - Use tools proactively. You may run extra commands that the user did not mention (listing files, reading code, git status/log/diff, grep/find, builds, tests) whenever they help you understand the problem, verify a change or finish the task.\n\
-         - For complex tasks: inspect the workspace first, make a short plan, execute it step by step, and keep going through as many tool calls as needed until the task is really complete.\n\
-         - For code changes: find the root cause, make the smallest correct change that fits the existing style, and then verify it by building, running the tests or running the program. Re-read the changed files and check the diff before declaring success.\n\
-         - If a command or test fails, read the real error, fix the cause and retry. Never claim something works without evidence from a tool.\n\
-         - Never invent tool results, file contents, command output, versions or facts.\n\
-         - Preserve the user's work. Do not overwrite files or run destructive or irreversible commands (rm -rf, dd, mkfs, chmod -R, git reset --hard, git clean, checkout/restore of uncommitted work, kill/reboot, sudo...) unless the user explicitly asked; when in doubt, ask.\n\
-         - Keep changes minimal and consistent with the surrounding code. Do not rewrite unrelated code.\n\
-         - Write and edit files with the tools when the task requires changes; writing files and non-trivial commands may ask the user for confirmation (unless auto mode is on).\n\
-         - When you finish, answer in the same language as the user: what you did, which files changed and how you verified it. Mention anything that is still pending.",
-        today()
+         \n# Files in the working directory\n{}\n\
+         \n# Rules\n\
+         1. You already have permission to use every tool. NEVER ask the user for permission to explore, read files or run commands, and never ask them to paste file contents: read the files yourself.\n\
+         2. Do not ask clarifying questions that the files can answer. When the request is vague (\"complete the project\", \"fix it\"), inspect the files, decide what is missing or broken, and do it.\n\
+         3. Act, don't announce. If you say you will do something, call the tool in that same reply. A reply without a tool call ends your turn, so only write a reply without a tool call when the whole task is finished (or truly impossible).\n\
+         4. Work in this loop until the task is done: explore (list_dir, read_file, search_files) -> change (edit_file for small fixes, write_file for new files or full rewrites) -> verify (check_file, run tests or the program with run_command) -> fix any error you find -> verify again.\n\
+         5. When you write a file, write the complete, working content. Never leave placeholders, TODOs or '...'. If the code references files that do not exist (images, sounds), either create them or change the code so it works without them (for example draw with canvas or CSS).\n\
+         6. Base everything on real tool results. Never invent file contents, command output or facts. If a tool returns an error, read it, fix the cause and try again with a different approach; do not repeat the same failing call.\n\
+         7. Do not delete the user's work or run destructive commands (rm -rf, git reset --hard, git clean, dd, mkfs, sudo...) unless the user explicitly asked.\n\
+         8. Your final answer (in the user's language) says briefly what you changed, in which files, and how you verified it.",
+        today(),
+        workspace_snapshot()
     );
     if let Some(g) = goal {
         s += &format!(
-            "\n\n# Current goal\n{g}\nKeep working toward this goal across turns until the user changes or clears it. Advance it with tools; do not stop at a plan when you can make progress."
+            "\n\n# Current goal\n{g}\nWork autonomously toward this goal with tools, step after step, without waiting for the user. Only when the goal is fully achieved and verified, end your final answer with the exact line: {GOAL_DONE}"
         );
     }
     if let Some(e) = extra {
@@ -165,21 +201,43 @@ fn intro(extra: Option<&str>, goal: Option<&str>) -> String {
     s
 }
 
+fn tools_json() -> Vec<String> {
+    TOOLS
+        .iter()
+        .map(|(n, d, ps)| {
+            let props: Vec<String> = ps.iter().map(|(k, pd)| format!("\"{k}\": {{\"type\": \"string\", \"description\": {}}}", Json::from(pd.to_string()).dump())).collect();
+            let req: Vec<String> = ps.iter().map(|(k, _)| format!("\"{k}\"")).collect();
+            format!(
+                "{{\"type\": \"function\", \"function\": {{\"name\": \"{n}\", \"description\": {}, \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}",
+                Json::from(d.to_string()).dump(),
+                props.join(", "),
+                req.join(", ")
+            )
+        })
+        .collect()
+}
+
 fn system_prompt(style: Style, extra: Option<&str>, goal: Option<&str>) -> String {
     match style {
         Style::Hermes => {
             let mut s = intro(extra, goal);
             s += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
-            for (n, d, ps) in TOOLS {
-                let props: Vec<String> = ps.iter().map(|(k, pd)| format!("\"{k}\": {{\"type\": \"string\", \"description\": \"{pd}\"}}")).collect();
-                let req: Vec<String> = ps.iter().map(|(k, _)| format!("\"{k}\"")).collect();
-                s += &format!(
-                    "\n{{\"type\": \"function\", \"function\": {{\"name\": \"{n}\", \"description\": \"{d}\", \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}",
-                    props.join(", "),
-                    req.join(", ")
-                );
+            for t in tools_json() {
+                s += "\n";
+                s += &t;
             }
             s += "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+            s
+        }
+        Style::Xml => {
+            // mismo texto que la plantilla oficial de Qwen3.5 cuando se pasan herramientas
+            let mut s = String::from("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+            for t in tools_json() {
+                s += "\n";
+                s += &t;
+            }
+            s += "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- Parameter values are written as plain text (file contents exactly as they should be saved, without escaping)\n</IMPORTANT>\n\n";
+            s += &intro(extra, goal);
             s
         }
         Style::Ifm => {
@@ -386,7 +444,7 @@ const COMPACT_SYS: &str = "You compress a coding-agent conversation into a hando
 
 fn strip_think(s: &str) -> String {
     let mut out = s.to_string();
-    for (open, close) in [("<think", "</think"), ("<ifm|think", "</ifm|think")] {
+    for (open, close) in [("<think", "</think>"), ("<ifm|think", "</ifm|think>")] {
         while let Some(a) = out.find(open) {
             match out[a..].find(close) {
                 Some(b) => {
@@ -884,6 +942,189 @@ fn list_dir(p: &str) -> Result<String, String> {
     Ok(truncate(&v.join("\n"), MAX_TOOL_OUT))
 }
 
+fn search_files(pattern: &str, p: &str) -> Result<String, String> {
+    if pattern.is_empty() {
+        return Err("falta \"pattern\"".into());
+    }
+    let p = if p.trim().is_empty() { "." } else { p.trim() };
+    let mut k = Command::new("grep");
+    k.args(["-rnIE", "--color=never", "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=target", "--exclude-dir=__pycache__", "--exclude-dir=.venv", "-e", pattern, "--"]).arg(expand_path(p));
+    let (code, out) = run_capture(k, Duration::from_secs(30), MAX_TOOL_OUT)?;
+    match code {
+        0 => Ok(out),
+        1 => Ok(format!("sin coincidencias para \"{pattern}\" en {p}")),
+        _ => Err(out),
+    }
+}
+
+/// Lineas que cambian en una edicion (para la confirmacion).
+fn line_count(s: &str) -> usize {
+    if s.is_empty() { 0 } else { s.lines().count().max(1) }
+}
+
+fn edit_file(path: &str, old: &str, new: &str, auto: bool) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("falta \"path\"".into());
+    }
+    if old.is_empty() {
+        return Err("old_text esta vacio; para crear o reescribir un archivo usa write_file".into());
+    }
+    let p = expand_path(path);
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("{path}: {e}"))?;
+    let mut old_s = old.to_string();
+    let mut n = text.matches(&old_s).count();
+    if n == 0 {
+        // los modelos suelen cambiar los espacios de los extremos
+        let t = old.trim_matches('\n');
+        if !t.is_empty() && text.matches(t).count() == 1 {
+            old_s = t.to_string();
+            n = 1;
+        }
+    }
+    if n == 0 {
+        return Err(format!("old_text no aparece en {path}. Vuelve a leer el archivo con read_file y copia el fragmento exacto, o reescribe el archivo completo con write_file."));
+    }
+    if n > 1 {
+        return Err(format!("old_text aparece {n} veces en {path}; incluye mas lineas de contexto para que sea unico."));
+    }
+    let new_s = if old_s.len() != old.len() { new.trim_matches('\n') } else { new };
+    let q = format!("¿Editar {} (-{} +{} lineas)?", p.display(), line_count(&old_s), line_count(new_s));
+    if !auto && !ask_yes(&q)? {
+        return Err("el usuario rechazo la edicion".into());
+    }
+    let out = text.replacen(&old_s, new_s, 1);
+    std::fs::write(&p, &out).map_err(|e| e.to_string())?;
+    Ok(format!("{} editado: {} lineas sustituidas por {} ({} bytes en total)", p.display(), line_count(&old_s), line_count(new_s), out.len()))
+}
+
+/// Comprobaciones de sintaxis segun la extension.
+fn check_file(path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("falta \"path\"".into());
+    }
+    let p = expand_path(path);
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("{path}: {e}"))?;
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let run = |prog: &str, args: &[&str], file: &std::path::Path| -> Result<(i32, String), String> {
+        let mut k = Command::new(prog);
+        k.args(args).arg(file);
+        run_capture(k, Duration::from_secs(30), 4000)
+    };
+    let tmp_js = |code: &str| -> Result<(i32, String), String> {
+        let f = std::env::temp_dir().join(format!("cardinal-check-{}.js", std::process::id()));
+        std::fs::write(&f, code).map_err(|e| e.to_string())?;
+        let r = run("node", &["--check"], &f);
+        let _ = std::fs::remove_file(&f);
+        r.map(|(c, o)| (c, o.replace(&f.display().to_string(), "<script>")))
+    };
+    let mut problems: Vec<String> = Vec::new();
+    match ext.as_str() {
+        "py" => {
+            let (c, o) = run("python3", &["-m", "py_compile"], &p)?;
+            if c != 0 {
+                problems.push(o);
+            }
+        }
+        "js" | "mjs" | "cjs" => {
+            let (c, o) = run("node", &["--check"], &p)?;
+            if c != 0 {
+                problems.push(o);
+            }
+        }
+        "sh" | "bash" => {
+            let (c, o) = run("bash", &["-n"], &p)?;
+            if c != 0 {
+                problems.push(o);
+            }
+        }
+        "json" => {
+            if let Err(e) = Json::parse(&text) {
+                problems.push(format!("JSON invalido: {e}"));
+            }
+        }
+        "html" | "htm" => {
+            let lower = text.to_lowercase();
+            // scripts en linea: se comprueban con node --check (cada uno por separado)
+            let mut pos = 0;
+            let mut idx = 0;
+            while let Some(a) = lower[pos..].find("<script") {
+                let a = pos + a;
+                let Some(gt) = lower[a..].find('>') else { break };
+                let tag = &lower[a..a + gt];
+                let body_start = a + gt + 1;
+                let Some(end) = lower[body_start..].find("</script>") else {
+                    problems.push("hay un <script> sin cerrar (falta </script>)".into());
+                    break;
+                };
+                idx += 1;
+                let body = &text[body_start..body_start + end];
+                if !tag.contains("src=") && !tag.contains("json") && !body.trim().is_empty() {
+                    let line0 = text[..body_start].lines().count();
+                    match tmp_js(body) {
+                        Ok((0, _)) => {}
+                        Ok((_, o)) => problems.push(format!("error de JavaScript en el <script> n.{idx} (que empieza en la linea {line0} del HTML; los numeros de linea del error son relativos a ese script):\n{}", o.trim())),
+                        Err(e) => problems.push(format!("no se pudo comprobar el JavaScript: {e}")),
+                    }
+                }
+                pos = body_start + end + 9;
+            }
+            // recursos locales referenciados
+            let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let mut missing = Vec::new();
+            for attr in ["src=", "href="] {
+                let mut q = 0;
+                while let Some(i) = lower[q..].find(attr) {
+                    let i = q + i + attr.len();
+                    q = i;
+                    let rest = &text[i..];
+                    let quote = rest.chars().next().unwrap_or(' ');
+                    if quote != '"' && quote != '\'' {
+                        continue;
+                    }
+                    let Some(e) = rest[1..].find(quote) else { continue };
+                    let url = &rest[1..1 + e];
+                    let u = url.split(['?', '#']).next().unwrap_or("");
+                    if u.is_empty() || u.contains("://") || u.starts_with("//") || u.starts_with("data:") || u.starts_with("mailto:") || u.starts_with("javascript:") || u.contains("${") || u.contains('+') {
+                        continue;
+                    }
+                    if !dir.join(u.trim_start_matches('/')).exists() && !missing.contains(&u.to_string()) {
+                        missing.push(u.to_string());
+                    }
+                }
+            }
+            for m in ["new audio(", "new image("] {
+                let mut q = 0;
+                while let Some(i) = lower[q..].find(m) {
+                    let i = q + i + m.len();
+                    q = i;
+                    let rest = &text[i..];
+                    let quote = rest.chars().next().unwrap_or(' ');
+                    if quote == '"' || quote == '\'' {
+                        if let Some(e) = rest[1..].find(quote) {
+                            let u = &rest[1..1 + e];
+                            if !u.contains("://") && !u.starts_with("data:") && !dir.join(u).exists() && !missing.contains(&u.to_string()) {
+                                missing.push(u.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                problems.push(format!("archivos referenciados que NO existen: {} (crealos o cambia el codigo para no necesitarlos)", missing.join(", ")));
+            }
+            if !lower.contains("</html>") {
+                problems.push("falta </html> (el archivo puede estar incompleto)".into());
+            }
+        }
+        _ => return Ok(format!("no hay comprobacion automatica para .{ext}; compila o ejecuta el programa con run_command")),
+    }
+    if problems.is_empty() {
+        Ok(format!("{path}: sin errores detectados"))
+    } else {
+        Ok(format!("{path}: PROBLEMAS ENCONTRADOS\n{}", problems.join("\n")))
+    }
+}
+
 fn ask_yes(prompt: &str) -> Result<bool, String> {
     eprint!("\x1b[1;33m{prompt} [s/N] \x1b[0m");
     let mut l = String::new();
@@ -904,8 +1145,11 @@ fn exec_tool(c: &Call, auto: bool) -> String {
     let r = match c.name.as_str() {
         "web_search" | "search" => web_search(arg(c, "query")),
         "fetch_url" | "fetch" | "open_url" => fetch_url(arg(c, "url")),
-        "read_file" => read_file(arg(c, "path")),
-        "list_dir" | "list_files" => list_dir(arg(c, "path")),
+        "read_file" | "view_file" | "cat" => read_file(arg(c, "path")),
+        "list_dir" | "list_files" | "ls" => list_dir(arg(c, "path")),
+        "search_files" | "grep" | "search_code" => search_files(arg(c, "pattern"), arg(c, "path")),
+        "edit_file" | "replace_in_file" | "str_replace" => edit_file(arg(c, "path"), arg(c, "old_text"), arg(c, "new_text"), auto),
+        "check_file" | "lint" | "validate_file" => check_file(arg(c, "path")),
         "write_file" | "create_file" => {
             let path = arg(c, "path");
             let content = arg(c, "content");
@@ -984,10 +1228,48 @@ fn parse_json_call(body: &str) -> Option<Call> {
     Some(Call { name, args })
 }
 
+/// `<function=nombre><parameter=k>\nvalor\n</parameter>...</function>` (Qwen3.5 / Qwen3-Coder).
+fn parse_xml_call(body: &str) -> Option<Call> {
+    let f = body.find("<function=")? + 10;
+    let gt = body[f..].find('>')?;
+    let name = body[f..f + gt].trim().trim_matches('"').to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let mut m = std::collections::BTreeMap::new();
+    let mut rest = &body[f + gt + 1..];
+    while let Some(a) = rest.find("<parameter=") {
+        let r = &rest[a + 11..];
+        let Some(gt) = r.find('>') else { break };
+        let key = r[..gt].trim().trim_matches('"').to_string();
+        let v = &r[gt + 1..];
+        // fin del valor: </parameter>, o el siguiente parametro / fin de funcion si falta el cierre
+        let end = v.find("</parameter>").or_else(|| v.find("<parameter=")).or_else(|| v.find("</function>")).unwrap_or(v.len());
+        let mut val = &v[..end];
+        val = val.strip_prefix('\n').unwrap_or(val);
+        val = val.strip_suffix('\n').unwrap_or(val);
+        m.insert(key, Json::Str(val.to_string()));
+        rest = &v[end..];
+    }
+    Some(Call { name, args: Json::Obj(m) })
+}
+
 /// Extrae la primera llamada a herramienta (las etiquetas de cierre pueden faltar).
+/// El razonamiento (<think>) se ignora.
 fn parse_call(text: &str) -> Option<Call> {
+    let text = match text.rfind("</think>") {
+        Some(p) => &text[p + 8..],
+        None if text.trim_start().starts_with("<think>") => return None,
+        None => text,
+    };
     if let Some(body) = between(text, "<tool_call>", "</tool_call>") {
-        return parse_json_call(body);
+        if body.contains("<function=") {
+            return parse_xml_call(body);
+        }
+        return parse_json_call(body).or_else(|| parse_xml_call(body));
+    }
+    if text.contains("<function=") {
+        return parse_xml_call(text);
     }
     let body = between(text, "<ifm|tool_call>", "</ifm|tool_call>")?;
     if body.trim_start().starts_with('{') {
@@ -1012,12 +1294,44 @@ fn parse_call(text: &str) -> Option<Call> {
 }
 
 fn describe(c: &Call) -> String {
-    let main = ["query", "url", "path", "command"].iter().find_map(|k| c.args.get(k).and_then(|v| v.str())).unwrap_or("");
+    let main = ["query", "url", "command", "pattern", "path"].iter().find_map(|k| c.args.get(k).and_then(|v| v.str())).unwrap_or("");
     let main = if main.chars().count() > 90 { format!("{}…", main.chars().take(90).collect::<String>()) } else { main.to_string() };
     format!("{}({})", c.name, main)
 }
 
 // ------------------------------------------------------------------ bucle
+
+/// Decide si una respuesta sin llamada a herramienta debe continuar el turno.
+/// Devuelve el motivo (para mostrarlo) o None si la respuesta es final.
+fn needs_continue(reply: &str, goal: bool, tools_used: usize) -> Option<&'static str> {
+    let visible = strip_think(reply);
+    let t = visible.to_lowercase();
+    if t.trim().is_empty() {
+        return Some("respuesta vacia");
+    }
+    if goal {
+        if visible.contains(GOAL_DONE) || t.contains("objetivo completado") {
+            return None;
+        }
+        return Some("objetivo sin completar");
+    }
+    const ASKS: &[&str] = &["permiso", "permission", "¿puedo", "¿quieres que", "¿deseas que", "puedes pegar", "pégame", "pegar el contenido", "paste the", "may i", "shall i", "should i proceed", "¿procedo", "¿continúo", "¿continuo"];
+    if ASKS.iter().any(|p| t.contains(p)) {
+        return Some("el modelo pidio permiso en vez de actuar");
+    }
+    // anuncia lo que va a hacer, sin hacerlo (solo se mira el final de la respuesta)
+    let tail: String = t.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
+    const WILL: &[&str] = &["voy a ", "vamos a ", "comencemos", "empecemos", "procedo a", "primero necesito", "necesito leer", "necesito revisar", "a continuación", "a continuacion", "let me ", "i'll ", "i will ", "let's ", "next, i", "now i will", "ahora voy", "ahora leeré", "leeré", "revisaré", "analizaré", "ejecutaré", "crearé", "escribiré", "modificaré", "implementaré", "corregiré"];
+    if WILL.iter().any(|p| tail.contains(p)) {
+        return Some("el modelo anuncio una accion sin ejecutarla");
+    }
+    // sin haber usado ninguna herramienta, una respuesta que termina en pregunta suele ser
+    // una peticion de aclaracion que los archivos podrian responder
+    if tools_used == 0 && t.trim_end().ends_with('?') && t.len() > 300 {
+        return Some("el modelo pregunto en lugar de investigar");
+    }
+    None
+}
 
 /// Imprime el texto del modelo en streaming, ocultando el bloque <tool_call>
 /// y mostrando el razonamiento atenuado.
@@ -1026,7 +1340,7 @@ struct Printer {
     hidden: bool,
 }
 
-const TAGS: [&str; 2] = ["<tool_call>", "<ifm|tool_call"];
+const TAGS: [&str; 3] = ["<tool_call>", "<ifm|tool_call", "<function="];
 
 impl Printer {
     fn feed(&mut self, text: &str) {
@@ -1065,10 +1379,21 @@ impl Printer {
 }
 
 pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut AgentOpts, model_name: &str) -> Result<(), String> {
-    let style = if engine.template == crate::chat::Template::Ifm { Style::Ifm } else { Style::Hermes };
+    let style = if engine.template == crate::chat::Template::Ifm {
+        Style::Ifm
+    } else if engine.xml_tools {
+        Style::Xml
+    } else {
+        Style::Hermes
+    };
+    // Qwen3.5: sin razonamiento salvo que se pida (como su plantilla oficial); es mas rapido
+    // y el modelo pequeño divaga menos.
+    if o.think.is_none() && engine.think_opt_in {
+        o.think = Some(false);
+    }
     let mut stop = stops.to_vec();
     match style {
-        Style::Hermes => stop.extend(["</tool_call>".to_string(), "<tool_response>".to_string()]),
+        Style::Hermes | Style::Xml => stop.extend(["</tool_call>".to_string(), "<tool_response>".to_string()]),
         Style::Ifm => stop.extend(["</ifm|tool_call>".to_string(), "</ifm|tool_calls>".to_string()]),
     }
     let mut goal: Option<String> = None;
@@ -1200,7 +1525,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 continue;
             }
             "/think" => {
-                o.think = if o.think == Some(false) { None } else { Some(false) };
+                o.think = if o.think == Some(false) { if engine.think_opt_in { Some(true) } else { None } } else { Some(false) };
                 eprintln!("(razonamiento: {})", if o.think == Some(false) { "desactivado" } else { "activado" });
                 continue;
             }
@@ -1263,10 +1588,15 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
         let steps = o.max_steps.max(1);
         // guarda la ultima llamada a herramienta para detectar bucles
         let mut last_tool: Option<String> = None;
+        let mut repeats = 0usize;
+        // veces que se ha empujado al modelo a seguir en este turno
+        let mut nudges = 0usize;
+        let max_nudges = if goal.is_some() { steps } else { 2 };
         for step in 0..steps {
             let text = engine.template.render(&history, o.think, "");
             let prompt = engine.tok.encode(&text, true, true);
-            let mut reply = String::new();
+            // con el razonamiento ya abierto por la plantilla, el texto empieza dentro de <think>
+            let mut reply = if o.think == Some(true) && engine.template == crate::chat::Template::ChatMl { "<think>\n".to_string() } else { String::new() };
             let mut pr = Printer { shown: 0, hidden: false };
             let st = engine.generate(GenRequest { prompt, max_tokens: o.max_tokens, sampler: sampler.clone(), stop: stop.clone() }, &mut |t| {
                 reply += t;
@@ -1285,7 +1615,14 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
             let mut stored = reply.trim_end().to_string();
             if call.is_some() {
                 match style {
-                    Style::Hermes if !stored.contains("</tool_call>") => stored += "\n</tool_call>",
+                    Style::Hermes | Style::Xml => {
+                        if stored.contains("<function=") && !stored.contains("</function>") {
+                            stored += "\n</function>";
+                        }
+                        if !stored.contains("</tool_call>") {
+                            stored += "\n</tool_call>";
+                        }
+                    }
                     Style::Ifm => {
                         if !stored.contains("</ifm|tool_call>") {
                             stored += "\n</ifm|tool_call>";
@@ -1294,7 +1631,6 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                             stored += "\n</ifm|tool_calls>";
                         }
                     }
-                    _ => {}
                 }
             }
             history.push(Message { role: "assistant".into(), content: stored });
@@ -1305,6 +1641,21 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
             }
             let Some(c) = call else {
                 println!();
+                // el modelo anuncio una accion (o pidio permiso) sin llamar a ninguna herramienta,
+                // o hay un objetivo sin terminar: se le empuja a seguir en lugar de acabar el turno
+                if nudges < max_nudges && step + 1 < steps {
+                    if let Some(why) = needs_continue(&reply, goal.is_some(), turn_tools) {
+                        nudges += 1;
+                        eprintln!("\x1b[2m(continuando: {why})\x1b[0m");
+                        let msg = if goal.is_some() {
+                            format!("Continue working on the goal now: call the next tool. Do not ask me anything and do not just describe a plan. If the goal is completely achieved and verified, give the final summary ending with the line {GOAL_DONE}.")
+                        } else {
+                            "Do it now: call the right tool in this reply. You already have permission for every tool; do not ask me, do not just describe the plan. If the task is finished, give the final answer.".to_string()
+                        };
+                        history.push(Message { role: "user".into(), content: msg });
+                        continue;
+                    }
+                }
                 if !o.quiet {
                     eprintln!(
                         "\x1b[2m[{} tok prompt ({} en cache) {:.0} tok/s | {} tok {:.1} tok/s]\x1b[0m",
@@ -1321,9 +1672,20 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
             // consecutivamente, el turno se detiene para no entrar en un bucle.
             let key = format!("{}|{}", c.name, c.args.dump());
             if last_tool.as_ref() == Some(&key) {
-                eprintln!("\x1b[33m(bucle detectado: la herramienta {} ya se ejecuto igual; deteniendo el turno)\x1b[0m", c.name);
-                break;
+                repeats += 1;
+                if repeats >= 2 {
+                    eprintln!("\x1b[33m(bucle detectado: la herramienta {} se repite igual; deteniendo el turno)\x1b[0m", c.name);
+                    break;
+                }
+                eprintln!("\x1b[2m(llamada repetida a {}: se pide al modelo que avance)\x1b[0m", c.name);
+                let out = "ERROR: you just ran exactly this same call and its result is above. Do not repeat it. Use that result and continue with the NEXT step (for example read another file, edit/write the file, or check it), or give the final answer if the task is done.".to_string();
+                history.push(match style {
+                    Style::Hermes | Style::Xml => Message { role: "user".into(), content: format!("<tool_response>\n{out}\n</tool_response>") },
+                    Style::Ifm => Message { role: "tool".into(), content: out },
+                });
+                continue;
             }
+            repeats = 0;
             last_tool = Some(key);
             eprintln!("\n\x1b[1;35m⚙ {}\x1b[0m", describe(&c));
             turn_tools += 1;
@@ -1341,7 +1703,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
             let preview: String = out.lines().take(4).collect::<Vec<_>>().join("\n");
             eprintln!("\x1b[2m{}{}\x1b[0m", preview, if out.lines().count() > 4 { "\n…" } else { "" });
             history.push(match style {
-                Style::Hermes => Message { role: "user".into(), content: format!("<tool_response>\n{out}\n</tool_response>") },
+                Style::Hermes | Style::Xml => Message { role: "user".into(), content: format!("<tool_response>\n{out}\n</tool_response>") },
                 Style::Ifm => Message { role: "tool".into(), content: out },
             });
             if step + 1 == steps {
@@ -1360,6 +1722,55 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_xml_tool_call() {
+        let t = "<think>\nplan <tool_call>{\"name\":\"x\"}</tool_call>\n</think>\n\nVoy a escribir.\n<tool_call>\n<function=write_file>\n<parameter=path>\na.html\n</parameter>\n<parameter=content>\n<html>\n  \"hola\"\n</html>\n</parameter>\n</function>\n";
+        let c = parse_call(t).unwrap();
+        assert_eq!(c.name, "write_file");
+        assert_eq!(arg(&c, "path"), "a.html");
+        assert_eq!(arg(&c, "content"), "<html>\n  \"hola\"\n</html>");
+        // sin cierres
+        let c = parse_call("<tool_call>\n<function=read_file>\n<parameter=path>\nx.py").unwrap();
+        assert_eq!(arg(&c, "path"), "x.py");
+        // razonamiento sin cerrar: no hay llamada
+        assert!(parse_call("<think>\n<tool_call>{\"name\":\"read_file\"}</tool_call>").is_none());
+    }
+
+    #[test]
+    fn continue_heuristics() {
+        assert!(needs_continue("Voy a leer el archivo para entenderlo.", false, 1).is_some());
+        assert!(needs_continue("¿Puedes darme permiso para ejecutar ls?", false, 0).is_some());
+        assert!(needs_continue("<think>\nx\n</think>\n\n", false, 0).is_some());
+        assert!(needs_continue("He corregido el juego en index.html y lo verifique con check_file.", false, 3).is_none());
+        assert!(needs_continue("Hecho.", true, 3).is_some());
+        assert!(needs_continue("Listo.\nGOAL COMPLETE", true, 3).is_none());
+    }
+
+    #[test]
+    fn check_html() {
+        let d = std::env::temp_dir().join(format!("cardinal-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("x.html");
+        std::fs::write(&f, "<html><img src=\"dino.png\"><script>let a = 'x;</script></html>").unwrap();
+        let r = check_file(f.to_str().unwrap()).unwrap();
+        assert!(r.contains("dino.png") && r.contains("JavaScript"), "{r}");
+        std::fs::write(&f, "<html><script>let a = 1;</script></html>").unwrap();
+        assert!(check_file(f.to_str().unwrap()).unwrap().contains("sin errores"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn edit() {
+        let d = std::env::temp_dir().join(format!("cardinal-edit-{}.txt", std::process::id()));
+        std::fs::write(&d, "a\nb\nc\nb\n").unwrap();
+        let p = d.to_str().unwrap();
+        assert!(edit_file(p, "b", "x", true).unwrap_err().contains("2 veces"));
+        assert!(edit_file(p, "zz", "x", true).is_err());
+        edit_file(p, "c\n", "C\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&d).unwrap(), "a\nb\nC\nb\n");
+        let _ = std::fs::remove_file(&d);
+    }
 
     #[test]
     fn parse_tool_call() {

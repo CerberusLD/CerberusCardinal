@@ -30,6 +30,10 @@ pub struct Engine {
     pub pool: Pool,
     pub st: State,
     pub template: Template,
+    /// La plantilla usa llamadas `<function=...><parameter=...>` (Qwen3.5, Qwen3-Coder).
+    pub xml_tools: bool,
+    /// El razonamiento esta desactivado salvo que se pida (`enable_thinking`, Qwen3.5).
+    pub think_opt_in: bool,
     pub name: String,
     pub load_ms: f64,
     /// Longitud maxima del borrador especulativo (0 = desactivado).
@@ -124,7 +128,10 @@ impl Engine {
         }
         model.gguf.mmap.advise_random();
         let tok = Tokenizer::from_gguf(&model.gguf)?;
-        let template = Template::detect(model.gguf.get_str("tokenizer.chat_template"), &model.cfg.arch);
+        let tpl_src = model.gguf.get_str("tokenizer.chat_template").unwrap_or("");
+        let template = Template::detect(Some(tpl_src).filter(|t| !t.is_empty()), &model.cfg.arch);
+        let xml_tools = tpl_src.contains("<function=");
+        let think_opt_in = tpl_src.contains("enable_thinking is true");
         let ctx = o.ctx.clamp(64, model.cfg.ctx_train.max(64));
         let cores = crate::sys::physical_core_cpus();
         let threads = o.threads.max(1);
@@ -158,7 +165,7 @@ impl Engine {
         }
         let st = if gpu.is_some() { State::new_light(&model, ctx) } else { State::new(&model, ctx, threads) };
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let e = Engine { model, tok, pool, st, template, name: name.to_string(), load_ms, spec_draft: if recurrent { 0 } else { o.spec_draft }, cache: Vec::new(),
+        let e = Engine { model, tok, pool, st, template, xml_tools, think_opt_in, name: name.to_string(), load_ms, spec_draft: if recurrent { 0 } else { o.spec_draft }, cache: Vec::new(),
             live: Default::default(), snap: None, gpu, use_qgpu, verbose: o.verbose, gpu_frac: o.gpu_frac };
         if o.verbose {
             e.print_info();

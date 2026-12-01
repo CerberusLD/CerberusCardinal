@@ -62,7 +62,8 @@ impl Template {
         let mut s = String::new();
         match self {
             Template::ChatMl => {
-                let last_user = msgs.iter().rposition(|m| m.role == "user");
+                // ultima consulta real del usuario (las respuestas de herramientas no cuentan)
+                let last_user = msgs.iter().rposition(|m| m.role == "user" && !m.content.trim_start().starts_with("<tool_response>"));
                 for (i, m) in msgs.iter().enumerate() {
                     let mut content = m.content.clone();
                     // Qwen3: quitar el razonamiento de turnos anteriores
@@ -74,8 +75,10 @@ impl Template {
                     s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, content);
                 }
                 s += "<|im_start|>assistant\n";
-                if think == Some(false) {
-                    s += "<think>\n\n</think>\n\n";
+                match think {
+                    Some(false) => s += "<think>\n\n</think>\n\n",
+                    Some(true) => s += "<think>\n",
+                    None => {}
                 }
             }
             Template::Ifm => {
