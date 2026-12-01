@@ -13,9 +13,18 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const MAX_STEPS: usize = 15;
-const MAX_TOOL_OUT: usize = 6000;
+const MAX_TOOL_OUT: usize = 10_000;
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+/// Pasos maximos de herramientas por turno (CARDINAL_MAX_STEPS, 40 por defecto).
+fn max_steps() -> usize {
+    std::env::var("CARDINAL_MAX_STEPS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(40)
+}
+
+/// Tiempo maximo de un comando de shell (CARDINAL_CMD_TIMEOUT, 120 s por defecto).
+fn cmd_timeout() -> u64 {
+    std::env::var("CARDINAL_CMD_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(120)
+}
 
 pub struct AgentOpts {
     pub think: Option<bool>,
@@ -43,10 +52,10 @@ fn today() -> String {
 const TOOLS: &[(&str, &str, &[(&str, &str)])] = &[
     ("web_search", "Search the internet. Returns titles, URLs and snippets.", &[("query", "search terms")]),
     ("fetch_url", "Download a web page and return its readable text.", &[("url", "full URL starting with http:// or https://")]),
-    ("read_file", "Read a text file.", &[("path", "file path")]),
-    ("write_file", "Create or overwrite a text file with the given full content.", &[("path", "file path"), ("content", "full text content of the file")]),
-    ("list_dir", "List the files in a folder.", &[("path", "folder path, '.' for the working directory")]),
-    ("run_command", "Run a bash command in the working directory and return its output.", &[("command", "bash command line")]),
+    ("read_file", "Read a text file. Use it to inspect source code and configuration before changing or explaining it.", &[("path", "file path")]),
+    ("write_file", "Create or overwrite a text file with the given full content. Use it to implement code changes.", &[("path", "file path"), ("content", "full text content of the file")]),
+    ("list_dir", "List the files in a folder. Start here when exploring an unfamiliar project.", &[("path", "folder path, '.' for the working directory")]),
+    ("run_command", "Run any bash command in the working directory: git, grep, find, builds, tests, scripts. Read-only and build/test commands run without asking; other commands may ask for confirmation.", &[("command", "bash command line")]),
 ];
 
 /// Formato de llamada a herramientas que espera cada familia de modelos.
@@ -58,17 +67,29 @@ enum Style {
     Ifm,
 }
 
-fn intro(extra: Option<&str>) -> String {
+fn intro(extra: Option<&str>, goal: Option<&str>) -> String {
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| ".".into());
     let mut s = format!(
-        "You are Cardinal, a helpful AI assistant running locally on the user's Linux computer, with tools to search the internet, read web pages, read and write files and run commands.\n\
+        "You are Cardinal, an autonomous software-engineering agent running locally on the user's Linux computer. You can search the internet, read web pages, inspect and edit files, and run shell commands.\n\
          Current date: {}. Working directory: {cwd}.\n\
-         Use tools whenever you need current information or need to act on files or the system; call one tool at a time and wait for its result. \
-         Never invent tool results or facts: base answers about current events or versions on what the tools returned. \
-         Never say you created a file or ran a command unless you actually called the tool and got its result. \
-         When you have what you need, give the final answer to the user, in the same language the user writes in.",
+         \n# How you work\n\
+         - Act instead of guessing. When the task depends on the codebase, the system or current information, find out with a tool; do not stop at advice when you can do the work.\n\
+         - Use tools proactively. You may run extra commands that the user did not mention (listing files, reading code, git status/log/diff, grep/find, builds, tests) whenever they help you understand the problem, verify a change or finish the task.\n\
+         - For complex tasks: inspect the workspace first, make a short plan, execute it step by step, and keep going through as many tool calls as needed until the task is really complete.\n\
+         - For code changes: find the root cause, make the smallest correct change that fits the existing style, and then verify it by building, running the tests or running the program. Re-read the changed files and check the diff before declaring success.\n\
+         - If a command or test fails, read the real error, fix the cause and retry. Never claim something works without evidence from a tool.\n\
+         - Never invent tool results, file contents, command output, versions or facts.\n\
+         - Preserve the user's work. Do not overwrite files or run destructive or irreversible commands (rm -rf, dd, mkfs, chmod -R, git reset --hard, git clean, checkout/restore of uncommitted work, kill/reboot, sudo...) unless the user explicitly asked; when in doubt, ask.\n\
+         - Keep changes minimal and consistent with the surrounding code. Do not rewrite unrelated code.\n\
+         - Write and edit files with the tools when the task requires changes; writing files and non-trivial commands may ask the user for confirmation (unless auto mode is on).\n\
+         - When you finish, answer in the same language as the user: what you did, which files changed and how you verified it. Mention anything that is still pending.",
         today()
     );
+    if let Some(g) = goal {
+        s += &format!(
+            "\n\n# Current goal\n{g}\nKeep working toward this goal across turns until the user changes or clears it. Advance it with tools; do not stop at a plan when you can make progress."
+        );
+    }
     if let Some(e) = extra {
         s += "\n\n";
         s += e;
@@ -76,10 +97,10 @@ fn intro(extra: Option<&str>) -> String {
     s
 }
 
-fn system_prompt(style: Style, extra: Option<&str>) -> String {
+fn system_prompt(style: Style, extra: Option<&str>, goal: Option<&str>) -> String {
     match style {
         Style::Hermes => {
-            let mut s = intro(extra);
+            let mut s = intro(extra, goal);
             s += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
             for (n, d, ps) in TOOLS {
                 let props: Vec<String> = ps.iter().map(|(k, pd)| format!("\"{k}\": {{\"type\": \"string\", \"description\": \"{pd}\"}}")).collect();
@@ -104,7 +125,7 @@ fn system_prompt(style: Style, extra: Option<&str>) -> String {
             s += "\n</ifm|tools>\n\nWhen calling tools, you MUST follow the tool-call format below:\n\n";
             s += "Wrap all tool calls in a single <ifm|tool_calls></ifm|tool_calls> block. For each call, write the function name at the start of <ifm|tool_call>, followed by paired <ifm|arg_key> and <ifm|arg_value> tags for each argument:\n\n<ifm|tool_calls>\n<ifm|tool_call>$FUNCTION_NAME\n<ifm|arg_key>$PARAMETER_NAME</ifm|arg_key>\n<ifm|arg_value>$PARAMETER_VALUE</ifm|arg_value>\n...\n</ifm|tool_call>\n</ifm|tool_calls>\n\nString and scalar parameters should be written as plain text. Array and object parameters should be written as JSON literals.";
             s += "\n\n";
-            s += &intro(extra);
+            s += &intro(extra, goal);
             s
         }
     }
@@ -121,6 +142,321 @@ fn truncate(s: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}\n[... recortado, {} caracteres en total]", &s[..end], s.len())
+}
+
+// ------------------------------------------------------- politica de comandos
+
+/// Que comandos puede ejecutar el agente sin preguntar. El resto pide confirmacion;
+/// `/auto` lo aprueba todo. Los de solo lectura nunca modifican nada; los de
+/// "workspace" son compilaciones/pruebas que escriben como mucho artefactos del
+/// propio proyecto (target/, node_modules temporales, etc.).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Trust {
+    ReadOnly,
+    Workspace,
+    Ask,
+}
+
+fn looks_destructive(cmd: &str) -> bool {
+    let c = format!(" {} ", cmd.to_ascii_lowercase());
+    [" rm ", " rmdir ", " mv ", " cp ", " dd ", " mkfs", " chmod ", " chown ", " truncate ", " shred ",
+     " git reset", " git clean", " git checkout", " git restore", " git revert", " git push", " git stash drop",
+     " kill", " pkill", " killall", " shutdown", " reboot", " systemctl", " sudo ", " su ", " doas "]
+        .iter()
+        .any(|p| c.contains(p))
+}
+
+/// Clasifica una linea de shell. Rechaza redirecciones, sustituciones y comandos
+/// encadenados con `&` suelto; los separadores `;`, `&&` y `|` se clasifican por su
+/// peor tramo.
+fn classify_command(cmd: &str) -> Trust {
+    let c = cmd.trim();
+    if c.is_empty() || c.contains('`') || c.contains("$(") || c.contains("${") || c.contains('\n') || c.contains('>') || c.contains('<') {
+        return Trust::Ask;
+    }
+    if c.replace("&&", "").contains('&') {
+        return Trust::Ask;
+    }
+    let mut worst = Trust::ReadOnly;
+    for seg in c.split([';', '|']).flat_map(|s| s.split("&&")) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        worst = worst.max(classify_segment(seg));
+        if worst == Trust::Ask {
+            break;
+        }
+    }
+    worst
+}
+
+fn classify_segment(seg: &str) -> Trust {
+    let mut it = seg.split_whitespace();
+    let Some(head) = it.next() else { return Trust::ReadOnly };
+    if head.contains('=') && !head.starts_with('-') {
+        return Trust::Ask; // VAR=valor comando ...
+    }
+    let name = head.rsplit('/').next().unwrap_or(head);
+    let args: Vec<&str> = it.collect();
+    if name == "cd" {
+        return Trust::ReadOnly;
+    }
+    match name {
+        "ls" | "dir" | "pwd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "rg" | "ag"
+        | "tree" | "file" | "stat" | "du" | "df" | "uname" | "whoami" | "id" | "hostname" | "date"
+        | "uptime" | "free" | "which" | "whereis" | "type" | "echo" | "printf" | "cut" | "sort" | "uniq"
+        | "tr" | "diff" | "cmp" | "jq" | "yq" | "xxd" | "od" | "md5sum" | "sha1sum" | "sha256sum"
+        | "realpath" | "readlink" | "basename" | "dirname" | "nl" | "comm" | "paste" | "join" | "tac" => Trust::ReadOnly,
+        "sed" => Trust::ReadOnly, // sin redirecciones no puede escribir
+        "awk" | "gawk" | "mawk" => {
+            if args.iter().any(|a| a.contains("system(")) { Trust::Ask } else { Trust::ReadOnly }
+        }
+        "find" => {
+            if args.iter().any(|a| matches!(*a, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")) {
+                Trust::Ask
+            } else {
+                Trust::ReadOnly
+            }
+        }
+        "git" => classify_git(&args),
+        "cargo" => classify_cargo(&args),
+        "make" | "ninja" | "ctest" => Trust::Workspace,
+        "cmake" => if args.first().is_some_and(|a| *a == "--build") { Trust::Workspace } else { Trust::Ask },
+        "go" => match args.first().copied() {
+            Some("test" | "build" | "vet") => Trust::Workspace,
+            _ => Trust::Ask,
+        },
+        "pytest" | "py.test" | "tox" | "nox" => Trust::Workspace,
+        "python" | "python3" => match (args.first().copied(), args.get(1).copied()) {
+            (Some("-m"), Some("pytest" | "unittest" | "mypy" | "ruff")) => Trust::Workspace,
+            _ => Trust::Ask,
+        },
+        "npm" | "pnpm" | "yarn" | "bun" => classify_node_tool(&args),
+        "tsc" => if args.iter().any(|a| *a == "--noEmit" || *a == "--noemit") { Trust::Workspace } else { Trust::Ask },
+        "eslint" | "ruff" | "flake8" | "mypy" | "shellcheck" | "rubocop" | "phpcs" => Trust::Workspace,
+        "black" | "prettier" | "rustfmt" | "gofmt" => {
+            if args.iter().any(|a| *a == "--check" || *a == "--diff" || *a == "-l" || *a == "-d") { Trust::Workspace } else { Trust::Ask }
+        }
+        "dotnet" => match args.first().copied() {
+            Some("test" | "build" | "restore") => Trust::Workspace,
+            _ => Trust::Ask,
+        },
+        "mvn" | "gradle" => match args.first().copied() {
+            Some("test" | "check" | "compile" | "verify") => Trust::Workspace,
+            _ => Trust::Ask,
+        },
+        "rspec" | "phpunit" => Trust::Workspace,
+        _ => Trust::Ask,
+    }
+}
+
+fn classify_git(args: &[&str]) -> Trust {
+    let sub = args.first().copied().unwrap_or("");
+    match sub {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "describe"
+        | "shortlog" | "reflog" | "grep" | "show-ref" | "cat-file" | "whatchanged" | "count-objects" | "fsck" => Trust::ReadOnly,
+        "branch" | "tag" => {
+            if args[1..].iter().any(|a| !a.starts_with('-')) { Trust::Ask } else { Trust::ReadOnly }
+        }
+        "remote" => {
+            if matches!(args.get(1).copied(), Some("add" | "remove" | "rm" | "set-url" | "rename" | "prune")) { Trust::Ask } else { Trust::ReadOnly }
+        }
+        "config" => {
+            if args.iter().any(|a| matches!(*a, "--get" | "--get-all" | "--list" | "-l")) { Trust::ReadOnly } else { Trust::Ask }
+        }
+        "stash" => {
+            if matches!(args.get(1).copied(), Some("list" | "show")) { Trust::ReadOnly } else { Trust::Ask }
+        }
+        "worktree" => {
+            if matches!(args.get(1).copied(), Some("list")) { Trust::ReadOnly } else { Trust::Ask }
+        }
+        "submodule" => {
+            if matches!(args.get(1).copied(), Some("status" | "summary")) { Trust::ReadOnly } else { Trust::Ask }
+        }
+        _ => Trust::Ask,
+    }
+}
+
+fn classify_cargo(args: &[&str]) -> Trust {
+    match args.first().copied() {
+        Some("build" | "check" | "test" | "clippy" | "bench" | "metadata" | "tree" | "doc" | "nextest" | "audit" | "rustc") => Trust::Workspace,
+        Some("fmt") => {
+            if args.iter().any(|a| *a == "--check") { Trust::Workspace } else { Trust::Ask }
+        }
+        _ => Trust::Ask,
+    }
+}
+
+fn classify_node_tool(args: &[&str]) -> Trust {
+    match args.first().copied() {
+        Some("test") => Trust::Workspace,
+        Some("run" | "exec") => match args.get(1).copied() {
+            Some("test" | "check" | "lint" | "typecheck" | "build" | "tsc" | "eslint" | "vitest" | "jest") => Trust::Workspace,
+            _ => Trust::Ask,
+        },
+        _ => Trust::Ask,
+    }
+}
+
+/// Cantidad de tokens: "16000", "16k", "1m".
+fn parse_amount(s: &str) -> Option<usize> {
+    let s = s.trim().to_ascii_lowercase();
+    let (num, mult) = if let Some(n) = s.strip_suffix('k') {
+        (n, 1000.0)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 1_000_000.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    num.trim().parse::<f64>().ok().filter(|v| *v > 0.0).map(|v| (v * mult) as usize)
+}
+
+// ------------------------------------------------------------ compactado
+
+const COMPACT_SYS: &str = "You compress a coding-agent conversation into a handoff summary. Preserve the user's goal and intent, decisions and constraints, files inspected or changed (exact paths), commands run with their key results or errors, and pending work. Be concise and factual; never invent details. Keep exact paths, commands and identifiers. Write in the same language as the conversation. Output only the summary, with short headings and bullets.";
+
+fn strip_think(s: &str) -> String {
+    let mut out = s.to_string();
+    for (open, close) in [("<think", "</think"), ("<ifm|think", "</ifm|think")] {
+        while let Some(a) = out.find(open) {
+            match out[a..].find(close) {
+                Some(b) => {
+                    let end = a + b + close.len();
+                    out.replace_range(a..end, "");
+                }
+                None => {
+                    out.truncate(a);
+                    break;
+                }
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+fn estimate_history(engine: &Engine, history: &[Message]) -> usize {
+    let text = engine.template.render(history, Some(false), "");
+    engine.tok.encode(&text, true, true).len()
+}
+
+/// Parte la conversacion en trozos que quepan en el contexto del resumen.
+fn split_history(history: &[Message], budget_tokens: usize) -> Vec<String> {
+    let max_chars = budget_tokens.saturating_mul(3).max(2000);
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for m in history {
+        let mut text = format!("### {}\n{}\n\n", m.role, m.content.trim());
+        if text.chars().count() > max_chars {
+            text = truncate(&text, max_chars);
+        }
+        if !cur.is_empty() && cur.chars().count() + text.chars().count() > max_chars {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(&text);
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn summarize(engine: &mut Engine, sampler: &SamplerCfg, user: &str, max_tokens: usize) -> Result<String, String> {
+    let msgs = [
+        Message { role: "system".into(), content: COMPACT_SYS.to_string() },
+        Message { role: "user".into(), content: user.to_string() },
+    ];
+    let text = engine.template.render(&msgs, Some(false), "");
+    let prompt = engine.tok.encode(&text, true, true);
+    let mut cfg = sampler.clone();
+    cfg.temperature = 0.2;
+    cfg.top_k = 20;
+    cfg.top_p = 0.9;
+    cfg.repeat_penalty = 1.05;
+    let mut out = String::new();
+    engine.generate(GenRequest { prompt, max_tokens, sampler: cfg, stop: vec![] }, &mut |t| {
+        out += t;
+        !crate::tui::INTERRUPT.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    let s = strip_think(&out);
+    if s.is_empty() {
+        Err("el modelo no devolvio resumen".into())
+    } else {
+        Ok(s)
+    }
+}
+
+/// Resume la conversacion y conserva los mensajes recientes, dejando el historial
+/// en torno a `target` tokens. Devuelve (tokens antes, tokens despues).
+fn compact_history(engine: &mut Engine, history: &mut Vec<Message>, system: &Message, target: usize, sampler: &SamplerCfg) -> Result<(usize, usize), String> {
+    if history.len() <= 2 {
+        return Err("no hay suficiente conversacion para compactar".into());
+    }
+    let before = estimate_history(engine, history);
+    let original = history.clone();
+    let ctx = engine.st.ctx;
+    let hi = ctx.saturating_sub(256).max(512);
+    let target = target.clamp(512.min(hi), hi);
+    let out_tokens = (target / 4).clamp(128, 1024);
+    let chunks = split_history(&history[1..], (ctx / 2).max(512));
+    if chunks.is_empty() {
+        return Err("no hay nada que resumir".into());
+    }
+    let mut acc = String::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        if chunks.len() > 1 {
+            eprintln!("\x1b[2m(compactando {}/{})\x1b[0m", i + 1, chunks.len());
+        }
+        let user = if acc.is_empty() {
+            format!("Conversation to summarize:\n\n{chunk}")
+        } else {
+            format!("Summary so far:\n\n{acc}\n\nNew conversation to merge into the summary:\n\n{chunk}")
+        };
+        acc = summarize(engine, sampler, &user, out_tokens)?;
+        if crate::tui::INTERRUPT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Err("interrumpido".into());
+        }
+    }
+    // conservar el tramo reciente que quepa junto al resumen
+    let mut keep: Vec<Message> = Vec::new();
+    let mut used = acc.chars().count() / 4 + 8;
+    let recent_budget = target.saturating_sub(used).max(target / 2);
+    for m in history[1..].iter().rev() {
+        let t = m.content.chars().count() / 4 + 8;
+        if !keep.is_empty() && used + t > recent_budget {
+            break;
+        }
+        used += t;
+        keep.push(m.clone());
+    }
+    keep.reverse();
+    if let Some(p) = keep.iter().position(|m| m.role == "user" && !m.content.starts_with("<tool_response>")) {
+        keep.drain(..p);
+    }
+    let summary = Message {
+        role: "user".into(),
+        content: format!("[Resumen de la conversacion anterior; continua desde aqui]\n\n{acc}"),
+    };
+    // Solo sustituir el historial si de verdad reduce el contexto.
+    loop {
+        let mut cand = Vec::with_capacity(2 + keep.len());
+        cand.push(system.clone());
+        cand.push(summary.clone());
+        cand.extend(keep.iter().cloned());
+        let after = estimate_history(engine, &cand);
+        if after < before {
+            *history = cand;
+            return Ok((before, after));
+        }
+        if keep.is_empty() {
+            *history = original;
+            return Err("la conversacion ya es mas corta que su resumen; no se compacta".into());
+        }
+        keep.remove(0);
+        while keep.first().is_some_and(|m| m.role != "user" || m.content.starts_with("<tool_response>")) {
+            keep.remove(0);
+        }
+    }
 }
 
 fn url_encode(s: &str) -> String {
@@ -528,11 +864,22 @@ fn exec_tool(c: &Call, auto: bool) -> String {
             if cmd.is_empty() {
                 Err("falta \"command\"".into())
             } else {
-                match if auto { Ok(true) } else { ask_yes(&format!("¿Ejecutar: {cmd} ?")) } {
+                let trust = classify_command(cmd);
+                let approved = if auto || trust != Trust::Ask {
+                    if !auto {
+                        let why = if trust == Trust::ReadOnly { "solo lectura" } else { "desarrollo" };
+                        eprintln!("\x1b[2m(comando de {why}: aprobado sin preguntar)\x1b[0m");
+                    }
+                    Ok(true)
+                } else {
+                    let warn = if looks_destructive(cmd) { " \x1b[1;31m(peligroso)\x1b[0m" } else { "" };
+                    ask_yes(&format!("¿Ejecutar: {cmd} ?{warn}"))
+                };
+                match approved {
                     Ok(true) => {
                         let mut k = Command::new("bash");
                         k.args(["-c", cmd]);
-                        run_capture(k, Duration::from_secs(120), MAX_TOOL_OUT).map(|(code, out)| format!("codigo de salida: {code}\n{out}"))
+                        run_capture(k, Duration::from_secs(cmd_timeout()), MAX_TOOL_OUT).map(|(code, out)| format!("codigo de salida: {code}\n{out}"))
                     }
                     Ok(false) => Err("el usuario rechazo ejecutar el comando".into()),
                     Err(e) => Err(e),
@@ -654,17 +1001,20 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
         Style::Hermes => stop.extend(["</tool_call>".to_string(), "<tool_response>".to_string()]),
         Style::Ifm => stop.extend(["</ifm|tool_call>".to_string(), "</ifm|tool_calls>".to_string()]),
     }
-    let mut base = vec![Message { role: "system".into(), content: system_prompt(style, o.system.as_deref()) }];
+    let mut goal: Option<String> = None;
+    let mut autocompact: Option<usize> = Some((engine.st.ctx * 3 / 4).max(1024));
+    let mut base = vec![Message { role: "system".into(), content: system_prompt(style, o.system.as_deref(), None) }];
     let mut history = base.clone();
     let device = if engine.gpu.is_some() { "GPU+CPU" } else { "CPU" };
+    let ac = autocompact.map(|n| format!("{n} tok")).unwrap_or_else(|| "off".into());
     eprintln!(
         "\n\x1b[1;31m  ◆ Cardinal\x1b[0m  agente local · \x1b[1m{model_name}\x1b[0m · contexto {} · {device}\n\
-         \x1b[2m  Busca en internet, lee paginas, lee/escribe archivos y ejecuta comandos.\n\
+         \x1b[2m  Agente de ingenieria: busca en internet, lee/escribe archivos, ejecuta comandos y verifica el resultado.\n\
          \x1b[2m  Carpeta de trabajo: {}\n\
-         \x1b[2m  /reset nueva conversacion · /cd DIR carpeta de trabajo · /auto aprobar acciones ({}) · /think razonamiento · /exit salir · Ctrl+C detiene la respuesta\x1b[0m\n",
+         \x1b[2m  /goal TEXTO · /compact [N] · /autocompact N|off · /reset · /cd DIR · /auto · /think · /exit · /help\n\
+         \x1b[2m  Lectura y build/test sin preguntar; el resto pide confirmacion (o /auto). Auto-compact: {ac}. Ctrl+C detiene.\x1b[0m\n",
         engine.st.ctx,
-        std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default(),
-        if o.auto { "si" } else { "no" }
+        std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()
     );
     crate::tui::install_sigint();
     let bar = crate::tui::StatusBar::new(
@@ -685,7 +1035,85 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
             break;
         }
         let line = line.trim_end_matches(['\n', '\r']).to_string();
-        match line.trim() {
+        let mut input = line.trim().to_string();
+        let mut turn = true;
+        // /goal [TEXTO|clear]: objetivo persistente que se inyecta en el prompt de sistema
+        if input == "/goal" || input.starts_with("/goal ") {
+            let arg = input.strip_prefix("/goal").unwrap_or("").trim().to_string();
+            if arg.is_empty() {
+                eprintln!("(objetivo: {})", goal.as_deref().unwrap_or("ninguno — usa /goal TEXTO"));
+                turn = false;
+            } else if matches!(arg.as_str(), "clear" | "off" | "none" | "borrar" | "limpiar") {
+                goal = None;
+                base[0].content = system_prompt(style, o.system.as_deref(), None);
+                history[0] = base[0].clone();
+                set_info(&|i| i.goal = false);
+                eprintln!("(objetivo borrado)");
+                turn = false;
+            } else {
+                goal = Some(arg.clone());
+                base[0].content = system_prompt(style, o.system.as_deref(), goal.as_deref());
+                history[0] = base[0].clone();
+                set_info(&|i| i.goal = true);
+                eprintln!("\x1b[1;33m(objetivo fijado: {arg})\x1b[0m");
+                input = arg;
+            }
+        }
+        if turn && (input == "/compact" || input.starts_with("/compact ")) {
+            let arg = input.strip_prefix("/compact").unwrap_or("").trim().to_string();
+            let mut ok = true;
+            let target = if arg.is_empty() {
+                autocompact.map(|n| (n / 2).max(1024)).unwrap_or(engine.st.ctx / 2)
+            } else {
+                match parse_amount(&arg) {
+                    Some(n) => n,
+                    None => {
+                        eprintln!("\x1b[33m(cantidad no valida: {arg}; usa p.ej. /compact 8000)\x1b[0m");
+                        ok = false;
+                        0
+                    }
+                }
+            };
+            if ok {
+                use std::sync::atomic::Ordering::Relaxed;
+                crate::tui::INTERRUPT.store(false, Relaxed);
+                crate::tui::BUSY.store(1, Relaxed);
+                eprintln!("\x1b[2m(compactando a ~{target} tokens...)\x1b[0m");
+                match compact_history(engine, &mut history, &base[0], target, sampler) {
+                    Ok((b, a)) => eprintln!("(contexto compactado: {b} -> {a} tokens)"),
+                    Err(e) => eprintln!("\x1b[33m(no se pudo compactar: {e})\x1b[0m"),
+                }
+                crate::tui::BUSY.store(0, Relaxed);
+            }
+            turn = false;
+        }
+        if turn && (input == "/autocompact" || input.starts_with("/autocompact ")) {
+            let arg = input.strip_prefix("/autocompact").unwrap_or("").trim().to_ascii_lowercase();
+            if arg.is_empty() {
+                eprintln!("(auto-compact: {})", autocompact.map(|n| format!("{n} tokens")).unwrap_or_else(|| "desactivado".into()));
+            } else if matches!(arg.as_str(), "off" | "no" | "0" | "nunca" | "desactivar") {
+                autocompact = None;
+                eprintln!("(auto-compact desactivado)");
+            } else if let Some(n) = parse_amount(&arg) {
+                let ctx = engine.st.ctx;
+                let n = if n >= ctx.saturating_sub(256) {
+                    let c = ctx.saturating_sub(1024).max(512);
+                    eprintln!("\x1b[33m(aviso: {n} no deja sitio en un contexto de {ctx}; se usara {c})\x1b[0m");
+                    c
+                } else {
+                    n.max(512)
+                };
+                autocompact = Some(n);
+                eprintln!("(auto-compact: {n} tokens)");
+            } else {
+                eprintln!("\x1b[33m(cantidad no valida: {arg}; usa p.ej. /autocompact 16000 o /autocompact off)\x1b[0m");
+            }
+            turn = false;
+        }
+        if !turn {
+            continue;
+        }
+        match input.as_str() {
             "" => continue,
             "/exit" | "/bye" | "/quit" | "/salir" => break,
             "/reset" | "/clear" => {
@@ -698,7 +1126,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 o.auto = !o.auto;
                 let a = o.auto;
                 set_info(&|i| i.auto = a);
-                eprintln!("(aprobacion automatica: {})", if o.auto { "activada — el agente escribira y ejecutara sin preguntar" } else { "desactivada" });
+                eprintln!("(aprobacion automatica: {})", if o.auto { "activada — todo se ejecutara sin preguntar" } else { "desactivada" });
                 continue;
             }
             "/think" => {
@@ -713,7 +1141,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                     match std::env::set_current_dir(&d) {
                         Ok(()) => {
                             // el prompt de sistema incluye la carpeta: se rehace y la conversacion sigue
-                            base[0].content = system_prompt(style, o.system.as_deref());
+                            base[0].content = system_prompt(style, o.system.as_deref(), goal.as_deref());
                             history[0] = base[0].clone();
                         }
                         Err(e) => {
@@ -726,19 +1154,44 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 continue;
             }
             "/help" | "/?" => {
-                eprintln!("/reset nueva conversacion | /cd DIR cambiar carpeta de trabajo | /auto aprobar acciones sin preguntar | /think activar o desactivar razonamiento | /exit salir");
+                eprintln!(
+                    "/goal [TEXTO|clear] fija o borra un objetivo persistente · /compact [N] resume la conversacion ahora \
+                     (objetivo ~N tokens) · /autocompact N|off compacta sola al llegar a N tokens\n\
+                     /reset nueva conversacion · /cd DIR cambiar carpeta de trabajo · /auto aprobar todo sin preguntar \
+                     · /think razonamiento · /exit salir\n\
+                     Los comandos de solo lectura y de build/test se ejecutan sin preguntar; el resto pide confirmacion salvo /auto."
+                );
                 continue;
             }
             _ => {}
         }
-        history.push(Message { role: "user".into(), content: line });
+        history.push(Message { role: "user".into(), content: input });
         use std::sync::atomic::Ordering::Relaxed;
         crate::tui::INTERRUPT.store(false, Relaxed);
         crate::tui::BUSY.store(1, Relaxed);
+        // auto-compact: si el contexto se acerca al limite, resumir antes de generar
+        if let Some(th) = autocompact {
+            let used = estimate_history(engine, &history);
+            if used >= th {
+                let target = ((th * 3 / 5).max(1024)).min(engine.st.ctx.saturating_sub(256));
+                // el mensaje actual no se resume: se aparta y se vuelve a añadir despues
+                let last = history.pop();
+                eprintln!("\x1b[2m(contexto {used} >= {th}; compactando a ~{target}...)\x1b[0m");
+                match compact_history(engine, &mut history, &base[0], target, sampler) {
+                    Ok((b, a)) => eprintln!("(contexto compactado: {b} -> {a} tokens)"),
+                    Err(e) => eprintln!("\x1b[33m(no se pudo compactar: {e})\x1b[0m"),
+                }
+                if let Some(m) = last {
+                    history.push(m);
+                }
+                crate::tui::INTERRUPT.store(false, Relaxed);
+            }
+        }
         let turn_t0 = Instant::now();
         let mut turn_tok = 0usize;
         let mut turn_tools = 0usize;
-        for step in 0..MAX_STEPS {
+        let steps = max_steps();
+        for step in 0..steps {
             let text = engine.template.render(&history, o.think, "");
             let prompt = engine.tok.encode(&text, true, true);
             let mut reply = String::new();
@@ -811,8 +1264,8 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 Style::Hermes => Message { role: "user".into(), content: format!("<tool_response>\n{out}\n</tool_response>") },
                 Style::Ifm => Message { role: "tool".into(), content: out },
             });
-            if step + 1 == MAX_STEPS {
-                eprintln!("\x1b[33m(limite de {MAX_STEPS} pasos de herramientas alcanzado)\x1b[0m");
+            if step + 1 == steps {
+                eprintln!("\x1b[33m(limite de {steps} pasos de herramientas alcanzado)\x1b[0m");
             }
         }
         crate::tui::BUSY.store(0, Relaxed);
@@ -852,5 +1305,40 @@ mod tests {
     #[test]
     fn date() {
         assert_eq!(today().len(), 10);
+    }
+
+    #[test]
+    fn command_trust() {
+        // solo lectura: se ejecutan sin preguntar
+        assert_eq!(classify_command("ls -la"), Trust::ReadOnly);
+        assert_eq!(classify_command("cat src/main.rs | head -20"), Trust::ReadOnly);
+        assert_eq!(classify_command("git status --short"), Trust::ReadOnly);
+        assert_eq!(classify_command("git diff --stat"), Trust::ReadOnly);
+        assert_eq!(classify_command("grep -rn TODO src/"), Trust::ReadOnly);
+        assert_eq!(classify_command("cd src && ls"), Trust::ReadOnly);
+        assert_eq!(classify_command("find . -name '*.rs'"), Trust::ReadOnly);
+        // desarrollo: build/test se ejecutan sin preguntar
+        assert_eq!(classify_command("cargo test"), Trust::Workspace);
+        assert_eq!(classify_command("cargo build --release"), Trust::Workspace);
+        assert_eq!(classify_command("cargo fmt --check"), Trust::Workspace);
+        assert_eq!(classify_command("python3 -m pytest -q"), Trust::Workspace);
+        assert_eq!(classify_command("npm test"), Trust::Workspace);
+        // escrituras, borrados y comandos desconocidos: piden confirmacion
+        assert_eq!(classify_command("cargo fmt"), Trust::Ask);
+        assert_eq!(classify_command("git reset --hard"), Trust::Ask);
+        assert_eq!(classify_command("git checkout main"), Trust::Ask);
+        assert_eq!(classify_command("rm -rf target"), Trust::Ask);
+        assert_eq!(classify_command("echo hola > f.txt"), Trust::Ask);
+        assert_eq!(classify_command("echo $(rm x)"), Trust::Ask);
+        assert_eq!(classify_command("comando-desconocido --x"), Trust::Ask);
+    }
+
+    #[test]
+    fn amounts() {
+        assert_eq!(parse_amount("16000"), Some(16000));
+        assert_eq!(parse_amount("16k"), Some(16000));
+        assert_eq!(parse_amount("1m"), Some(1_000_000));
+        assert_eq!(parse_amount("0"), None);
+        assert_eq!(parse_amount("mucho"), None);
     }
 }

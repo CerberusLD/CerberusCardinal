@@ -67,10 +67,31 @@ modelo y el dispositivo. Ctrl+C detiene la respuesta en curso; en el prompt, sal
 | `fetch_url` | descarga una página y la convierte en texto |
 | `read_file` / `list_dir` | lee archivos y carpetas |
 | `write_file` | crea o sobrescribe archivos (pide confirmación) |
-| `run_command` | ejecuta un comando de bash (pide confirmación, límite de 120 s) |
+| `run_command` | ejecuta un comando de bash (pide confirmación salvo política; límite de 120 s, `CARDINAL_CMD_TIMEOUT`) |
+
+El agente es autónomo en software de verdad: **actúa en vez de adivinar**. Cuando la tarea
+depende del código o del sistema, inspecciona con herramientas (`ls`, `cat`, `grep`, `git status`,
+`git diff`, `find`…) y ejecuta build/tests sin parar hasta ver el resultado. Puede lanzar comandos
+de solo lectura o de build/test que no mencionaste (`git status`, `cargo test`, `pytest`, …) sin
+pedirte nada; escrituras y comandos destructivos (con aviso) piden confirmación, salvo `/auto`.
+Los comandos con redirecciones, sustituciones o encadenamientos inseguros se clasifican como
+"requieren confirmación".
 
 Comandos dentro del chat: `/reset`, `/auto` (aprobar escrituras y comandos sin preguntar;
 también `--auto`), `/think` (activar o desactivar el razonamiento), `/exit`.
+- `/goal TEXTO` fija un **objetivo persistente** (se inyecta en el prompt de sistema y el agente
+  sigue trabajando hacia él en cada turno); `/goal clear` lo borra.
+- `/compact [N]` resume la conversación actual en un handoff de ~N tokens (por defecto, la mitad del
+  umbral de auto-compact; no sustituye el historial si no reduce el contexto).
+- `/autocompact N` activa el auto-compact al llegar a N tokens de contexto (por defecto, al 75 % del
+  contexto, p. ej. 6144 en un contexto de 8192); `/autocompact off` lo desactiva.
+
+El bucle del agente permite hasta **40 pasos de herramientas por turno**
+(`CARDINAL_MAX_STEPS`) y el output de herramientas llega a **10000 caracteres**
+(`MAX_TOOL_OUT`); cada comando tiene timeout configurable (`CARDINAL_CMD_TIMEOUT`, 120 s por defecto).
+El contexto se mantiene por debajo del límite con auto-compact (resumen incremental con tramo reciente
+conservado).
+
 El formato de llamada a herramientas se adapta al modelo: `<tool_call>{json}` de
 Qwen/Hermes, o `<ifm|tool_calls>` de K2-Horizon. Los modelos de 3–4B o más siguen
 las herramientas mucho mejor que los de 1–2B.

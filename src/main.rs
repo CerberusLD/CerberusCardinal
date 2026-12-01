@@ -44,7 +44,7 @@ CerberusCardinal {} — motor de inferencia LLM (GGUF) en Rust, cero dependencia
 
 USO:
   cardinal                                menu: chatear, iniciar el servidor local o detener modelos cargados
-  cardinal agent <modelo>                 agente: chat que busca en internet, lee/escribe archivos y ejecuta comandos
+  cardinal agent <modelo>                 agente: chat autonomo: busca/lee/escribe/archiva y ejecuta comandos (build/test sin preguntar)
   cardinal run   <modelo> [-p \"prompt\"]   chat simple, o una respuesta si se da -p
   cardinal serve <modelo> [--port 11435]   servidor compatible con Ollama y OpenAI
   cardinal bench <modelo> [--pp 128] [--tg 64]   mide velocidad de prompt y generacion
@@ -72,6 +72,8 @@ OPCIONES:
   --host H --port P     direccion del servidor (127.0.0.1:11435)
   -w, --workdir DIR     agente: carpeta de trabajo (por defecto la de los ajustes o la actual)
   --auto                agente: escribir archivos y ejecutar comandos sin pedir confirmacion
+  CARDINAL_MAX_STEPS    maximo de pasos de herramientas por turno del agente (por defecto 40)
+  CARDINAL_CMD_TIMEOUT  timeout en segundos de cada comando del agente (por defecto 120)
   -q, --quiet           sin estadisticas
 
 Auto-actualizacion: al arrancar se comprueba GitHub cada 6 h (CARDINAL_NO_UPDATE=1 la desactiva).",

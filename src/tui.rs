@@ -46,6 +46,8 @@ pub struct Info {
     /// resumen del ultimo turno, mostrado en reposo
     pub last: String,
     pub auto: bool,
+    /// hay un objetivo persistente (/goal)
+    pub goal: bool,
 }
 
 pub struct StatusBar {
@@ -102,13 +104,14 @@ fn render(live: &Live, info: &Info, cols: usize) -> String {
         }
     };
     let right = format!(
-        "ctx \x1b[{ctx_col}m{}\x1b[0;7m {}/{} │ {} │ {}{}",
+        "ctx \x1b[{ctx_col}m{}\x1b[0;7m {}/{} │ {} │ {}{}{}",
         bar(frac, 10),
         fmt_k(ctx_used),
         fmt_k(ctx),
         info.model,
         info.device,
-        if info.auto { " │ auto" } else { "" }
+        if info.auto { " │ auto" } else { "" },
+        if info.goal { " │ goal" } else { "" }
     );
     // longitud visible (sin secuencias ANSI)
     let vis = |s: &str| {
