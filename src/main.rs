@@ -421,9 +421,13 @@ struct Loaded {
 }
 
 fn load(a: &Args) -> Result<Loaded, String> {
+    load_with(a, a.ctx)
+}
+
+fn load_with(a: &Args, ctx: usize) -> Result<Loaded, String> {
     let name = a.model.as_deref().ok_or("falta el modelo (ruta .gguf o nombre de Ollama)")?;
     let r = ollama::resolve(name)?;
-    let opts = EngineOpts { threads: a.threads, ctx: a.ctx, mlock: a.mlock, prefault: a.prefault, verbose: !a.quiet, spec_draft: a.draft, gpu: a.gpu, gpu_frac: a.gpu_frac };
+    let opts = EngineOpts { threads: a.threads, ctx, mlock: a.mlock, prefault: a.prefault, verbose: !a.quiet, spec_draft: a.draft, gpu: a.gpu, gpu_frac: a.gpu_frac };
     let engine = Engine::load(&r.path, &r.name, &opts)?;
     // Parametros del Modelfile de Ollama y luego los de la linea de comandos.
     let mut sampler = SamplerCfg::default();
@@ -556,15 +560,25 @@ fn cmd_agent(mut a: Args) -> Result<(), String> {
     if a.model.is_none() {
         a.model = Some(menu::pick_model("¿Con qué modelo quieres chatear?").ok_or("no se eligio modelo")?);
     }
+    let name = a.model.clone().unwrap();
+    // Configuracion inicial: recomendada para el modelo, CLI (-c) y ultima usada.
+    let rec = agent::recommended(&name);
+    let mut cfg = config::AgentCfg { ctx: if a.ctx_set { a.ctx } else { rec.ctx }, max_steps: rec.max_steps, max_tokens: a.max_tokens.unwrap_or(0) };
+    let mut conf = config::Config::load();
+    let saved = conf.agent_cfg(&name);
     if !a.ctx_set {
-        a.ctx = 8192;
+        if let Some(s) = &saved { cfg = s.clone(); }
     }
-    let wd = a.workdir.as_deref().map(config::abs).or_else(|| config::Config::load().workdir);
+    // Antes de iniciar el chat: ajustar la configuracion o cargar la ultima usada.
+    let cfg = agent::pre_chat_cfg(&name, cfg, saved);
+    if conf.set_agent_cfg(&name, &cfg).is_ok() {
+        let _ = conf.save();
+    }
+    let wd = a.workdir.as_deref().map(config::abs).or_else(|| conf.workdir.clone());
     if let Some(w) = wd {
         std::env::set_current_dir(&w).map_err(|e| format!("carpeta de trabajo {}: {e}", w.display()))?;
     }
-    let name = a.model.clone().unwrap();
-    let mut l = load(&a)?;
+    let mut l = load_with(&a, cfg.ctx)?;
     let p = config_model_path();
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -572,10 +586,11 @@ fn cmd_agent(mut a: Args) -> Result<(), String> {
     let _ = std::fs::write(&p, &name);
     let mut o = agent::AgentOpts {
         think: if a.no_think { Some(false) } else { None },
-        max_tokens: a.max_tokens.unwrap_or(0),
+        max_tokens: cfg.max_tokens,
         quiet: a.quiet,
         auto: a.auto,
         system: l.system.take(),
+        max_steps: std::env::var("CARDINAL_MAX_STEPS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(cfg.max_steps),
     };
     agent::run(&mut l.engine, &l.sampler, &l.stop, &mut o, &name)
 }

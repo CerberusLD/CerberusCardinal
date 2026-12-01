@@ -94,7 +94,7 @@ fn ollama_stop(name: &str) -> bool {
 
 // ------------------------------------------------------------------ interfaz
 
-fn read_line(prompt: &str) -> Option<String> {
+pub fn read_line(prompt: &str) -> Option<String> {
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     let mut s = String::new();

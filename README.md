@@ -92,6 +92,23 @@ El bucle del agente permite hasta **40 pasos de herramientas por turno**
 El contexto se mantiene por debajo del límite con auto-compact (resumen incremental con tramo reciente
 conservado).
 
+### Configuracion por modelo
+
+Antes de iniciar el chat con un modelo, Cardinal aplica la **configuracion recomendada para esa
+familia de modelo** (contexto y pasos maximos de herramientas):
+
+| modelo | contexto recomendado | pasos max |
+|---|---|---|
+| `gemma3:1b` | 4096 | 25 |
+| `qwen3:1b` | 4096 | 25 |
+| `qwen3:1.7b` / `qwen3:3b` / `qwen3:4b` | 8192 | 30 |
+| `qwen3.5:2b` | 8192 | 30 |
+| otros | 8192 | 40 |
+
+En el paso inicial del chat (terminal interactiva) puedes **cambiar** el contexto, los pasos o los
+max tokens del modelo, o **cargar la ultima configuracion usada** para ese modelo; los ajustes quedan
+guardados por modelo.
+
 El formato de llamada a herramientas se adapta al modelo: `<tool_call>{json}` de
 Qwen/Hermes, o `<ifm|tool_calls>` de K2-Horizon. Los modelos de 3–4B o más siguen
 las herramientas mucho mejor que los de 1–2B.

@@ -8,7 +8,7 @@ use crate::chat::Message;
 use crate::engine::{Engine, GenRequest};
 use crate::json::Json;
 use crate::sampler::SamplerCfg;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -16,14 +16,80 @@ use std::time::{Duration, Instant};
 const MAX_TOOL_OUT: usize = 10_000;
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-/// Pasos maximos de herramientas por turno (CARDINAL_MAX_STEPS, 40 por defecto).
-fn max_steps() -> usize {
-    std::env::var("CARDINAL_MAX_STEPS").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(40)
-}
-
 /// Tiempo maximo de un comando de shell (CARDINAL_CMD_TIMEOUT, 120 s por defecto).
 fn cmd_timeout() -> u64 {
     std::env::var("CARDINAL_CMD_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(120)
+}
+
+/// Configuracion recomendada para un modelo concreto (contexto, pasos de herramientas).
+pub struct ModelRec {
+    pub ctx: usize,
+    pub max_steps: usize,
+}
+
+/// Recomendaciones por familia de modelo; para modelos desconocidos se usan los valores
+/// generales (contexto 8192, 40 pasos).
+pub fn recommended(model: &str) -> ModelRec {
+    let m = model.to_ascii_lowercase();
+    if m.contains("gemma") {
+        return ModelRec { ctx: 4096, max_steps: 25 };
+    }
+    if m.contains("qwen3.5") {
+        return ModelRec { ctx: 8192, max_steps: 30 };
+    }
+    if m.contains("qwen3") {
+        let small = m.contains("1b") || m.contains("0.6b") || m.contains("1.5b") || m.contains("0.9b");
+        return ModelRec { ctx: if small { 4096 } else { 8192 }, max_steps: if small { 25 } else { 30 } };
+    }
+    if m.contains("k2") || m.contains("horizon") {
+        return ModelRec { ctx: 8192, max_steps: 30 };
+    }
+    ModelRec { ctx: 8192, max_steps: 40 }
+}
+
+/// Paso de configuracion antes de iniciar el chat con el modelo: permite cambiar el
+/// contexto, los pasos de herramientas y los max tokens, o cargar la ultima configuracion
+/// usada para ese modelo. No pregunta nada si la entrada no es un terminal (p. ej. -p).
+pub fn pre_chat_cfg(model: &str, mut cfg: crate::config::AgentCfg, saved: Option<crate::config::AgentCfg>) -> crate::config::AgentCfg {
+    if !std::io::stdin().is_terminal() {
+        return cfg;
+    }
+    let mut conf = crate::config::Config::load();
+    loop {
+        eprintln!("\n\x1b[1mConfiguracion del modelo para el chat\x1b[0m: \x1b[1m{model}\x1b[0m");
+        eprintln!("  \x1b[1;36m1\x1b[0m  Contexto: {} tokens", cfg.ctx);
+        eprintln!("  \x1b[1;36m2\x1b[0m  Pasos maximos de herramientas: {}", cfg.max_steps);
+        eprintln!("  \x1b[1;36m3\x1b[0m  Max tokens por respuesta: {} (0 = sin limite)", cfg.max_tokens);
+        eprintln!("  \x1b[1;36m4\x1b[0m  Cargar la ultima configuracion usada para este modelo");
+        eprintln!("  \x1b[1;36m5\x1b[0m  Empezar con la configuracion actual");
+        let Some(o) = crate::menu::read_line("Opcion [5]: ") else { return cfg };
+        let t = o.trim();
+        match t {
+            "1" => {
+                let v = crate::menu::read_line("Contexto en tokens: ").unwrap_or_default();
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    if n > 0 { cfg.ctx = n; conf.set_agent_cfg(model, &cfg).ok(); }
+                }
+            }
+            "2" => {
+                let v = crate::menu::read_line("Pasos maximos de herramientas: ").unwrap_or_default();
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    if n > 0 { cfg.max_steps = n; conf.set_agent_cfg(model, &cfg).ok(); }
+                }
+            }
+            "3" => {
+                let v = crate::menu::read_line("Max tokens por respuesta (0 = sin limite): ").unwrap_or_default();
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    cfg.max_tokens = n;
+                    conf.set_agent_cfg(model, &cfg).ok();
+                }
+            }
+            "4" => {
+                if let Some(s) = &saved { cfg = s.clone(); } else { eprintln!("\x1b[33m(no hay configuracion guardada para este modelo)\x1b[0m"); }
+            }
+            _ => return cfg,
+        }
+    }
 }
 
 pub struct AgentOpts {
@@ -32,6 +98,8 @@ pub struct AgentOpts {
     pub quiet: bool,
     pub auto: bool,
     pub system: Option<String>,
+    /// Pasos maximos de herramientas por turno.
+    pub max_steps: usize,
 }
 
 fn today() -> String {
@@ -1190,7 +1258,9 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
         let turn_t0 = Instant::now();
         let mut turn_tok = 0usize;
         let mut turn_tools = 0usize;
-        let steps = max_steps();
+        let steps = o.max_steps.max(1);
+        // guarda la ultima llamada a herramienta para detectar bucles
+        let mut last_tool: Option<String> = None;
         for step in 0..steps {
             let text = engine.template.render(&history, o.think, "");
             let prompt = engine.tok.encode(&text, true, true);
@@ -1245,6 +1315,14 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 }
                 break;
             };
+            // bucle: si la misma herramienta con los mismos argumentos se repite
+            // consecutivamente, el turno se detiene para no entrar en un bucle.
+            let key = format!("{}|{}", c.name, c.args.dump());
+            if last_tool.as_ref() == Some(&key) {
+                eprintln!("\x1b[33m(bucle detectado: la herramienta {} ya se ejecuto igual; deteniendo el turno)\x1b[0m", c.name);
+                break;
+            }
+            last_tool = Some(key);
             eprintln!("\n\x1b[1;35m⚙ {}\x1b[0m", describe(&c));
             turn_tools += 1;
             let name = c.name.clone();
