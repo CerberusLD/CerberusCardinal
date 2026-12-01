@@ -928,11 +928,13 @@ fn exec_tool(c: &Call, auto: bool) -> String {
             }
         }
         "run_command" | "shell" | "bash" => {
-            let cmd = arg(c, "command");
+            let raw = arg(c, "command");
+            // los scripts python se ejecutan con el interprete explicito: `./x.py` -> `python3 ./x.py`
+            let cmd = if raw.trim().starts_with("./") && raw.trim().ends_with(".py") { format!("python3 {}", raw.trim()) } else { raw.to_string() };
             if cmd.is_empty() {
                 Err("falta \"command\"".into())
             } else {
-                let trust = classify_command(cmd);
+                let trust = classify_command(&cmd);
                 let approved = if auto || trust != Trust::Ask {
                     if !auto {
                         let why = if trust == Trust::ReadOnly { "solo lectura" } else { "desarrollo" };
@@ -940,13 +942,13 @@ fn exec_tool(c: &Call, auto: bool) -> String {
                     }
                     Ok(true)
                 } else {
-                    let warn = if looks_destructive(cmd) { " \x1b[1;31m(peligroso)\x1b[0m" } else { "" };
+                    let warn = if looks_destructive(&cmd) { " \x1b[1;31m(peligroso)\x1b[0m" } else { "" };
                     ask_yes(&format!("¿Ejecutar: {cmd} ?{warn}"))
                 };
                 match approved {
                     Ok(true) => {
                         let mut k = Command::new("bash");
-                        k.args(["-c", cmd]);
+                        k.args(["-c", cmd.as_str()]);
                         run_capture(k, Duration::from_secs(cmd_timeout()), MAX_TOOL_OUT).map(|(code, out)| format!("codigo de salida: {code}\n{out}"))
                     }
                     Ok(false) => Err("el usuario rechazo ejecutar el comando".into()),
