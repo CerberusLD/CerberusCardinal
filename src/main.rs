@@ -9,6 +9,7 @@ mod engine;
 mod gguf;
 mod json;
 mod kernels;
+mod menu;
 mod model;
 mod ollama;
 mod pool;
@@ -17,6 +18,7 @@ mod sampler;
 mod server;
 mod sys;
 mod tokenizer;
+mod tui;
 mod update;
 
 use chat::Message;
@@ -39,7 +41,7 @@ fn usage() {
 CerberusCardinal {} — motor de inferencia LLM (GGUF) en Rust, cero dependencias
 
 USO:
-  cardinal                                agente con el ultimo modelo usado (lo pregunta la primera vez)
+  cardinal                                menu: chatear, iniciar el servidor local o detener modelos cargados
   cardinal agent <modelo>                 agente: chat que busca en internet, lee/escribe archivos y ejecuta comandos
   cardinal run   <modelo> [-p \"prompt\"]   chat simple, o una respuesta si se da -p
   cardinal serve <modelo> [--port 11435]   servidor compatible con Ollama y OpenAI
@@ -224,7 +226,15 @@ fn main() {
     let cmd = a.cmd.clone();
     let r = match cmd.as_str() {
         "list" | "ls" => cmd_list(),
-        "agent" | "agente" | "" => cmd_agent(a),
+        "" => match menu::run() {
+            menu::Choice::Agent(m) => {
+                let mut a = a;
+                a.model = Some(m);
+                cmd_agent(a)
+            }
+            menu::Choice::Exit => Ok(()),
+        },
+        "agent" | "agente" => cmd_agent(a),
         "update" | "actualizar" => update::cmd(),
         "version" | "--version" => {
             println!("cardinal {} ({})", env!("CARGO_PKG_VERSION"), update::BUILD_SHA);
@@ -531,33 +541,10 @@ fn config_model_path() -> std::path::PathBuf {
     base.join("cardinal").join("model")
 }
 
-/// Elige el modelo del agente: argumento, el ultimo usado, o se pregunta.
-fn pick_model() -> Result<String, String> {
-    if let Ok(m) = std::fs::read_to_string(config_model_path()) {
-        let m = m.trim().to_string();
-        if !m.is_empty() && ollama::resolve(&m).is_ok() {
-            return Ok(m);
-        }
-    }
-    let l = ollama::list();
-    if l.is_empty() {
-        return Err("no hay modelos: instala uno con Ollama o usa `cardinal agent ruta/al/modelo.gguf`".into());
-    }
-    eprintln!("Modelos disponibles:");
-    for (i, (n, s)) in l.iter().enumerate() {
-        eprintln!("  {:>2}. {:<46} {:>6.2} GB", i + 1, n, *s as f64 / 1e9);
-    }
-    eprint!("Elige un modelo [1-{}]: ", l.len());
-    let mut s = String::new();
-    std::io::stdin().lock().read_line(&mut s).map_err(|e| e.to_string())?;
-    let i: usize = s.trim().parse().map_err(|_| "seleccion invalida".to_string())?;
-    l.get(i.wrapping_sub(1)).map(|(n, _)| n.clone()).ok_or_else(|| "seleccion invalida".to_string())
-}
-
 fn cmd_agent(mut a: Args) -> Result<(), String> {
     update::auto();
     if a.model.is_none() {
-        a.model = Some(pick_model()?);
+        a.model = Some(menu::pick_model("¿Con qué modelo quieres chatear?").ok_or("no se eligio modelo")?);
     }
     if !a.ctx_set {
         a.ctx = 8192;
@@ -589,6 +576,7 @@ fn cmd_serve(a: &Args) -> Result<(), String> {
         max_tokens: a.max_tokens.unwrap_or(0),
     };
     let addr = format!("{}:{}", a.host, a.port);
+    menu::register_server(a.model.as_deref().unwrap_or(""), &addr);
     server::serve(l.engine, d, &addr).map_err(|e| format!("servidor: {e}"))
 }
 

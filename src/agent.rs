@@ -656,12 +656,24 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
     }
     let base = vec![Message { role: "system".into(), content: system_prompt(style, o.system.as_deref()) }];
     let mut history = base.clone();
+    let device = if engine.gpu.is_some() { "GPU+CPU" } else { "CPU" };
     eprintln!(
-        "\x1b[1;31mCardinal\x1b[0m — agente local con \x1b[1m{model_name}\x1b[0m. Puede buscar en internet, leer paginas, \
-         leer/escribir archivos y ejecutar comandos.\n\
-         Comandos: /reset  /auto (aprobar acciones sin preguntar: {})  /think  /exit   Ctrl+D para salir.\n",
+        "\n\x1b[1;31m  ◆ Cardinal\x1b[0m  agente local · \x1b[1m{model_name}\x1b[0m · contexto {} · {device}\n\
+         \x1b[2m  Busca en internet, lee paginas, lee/escribe archivos y ejecuta comandos.\n\
+         \x1b[2m  /reset nueva conversacion · /auto aprobar acciones ({}) · /think razonamiento · /exit salir · Ctrl+C detiene la respuesta\x1b[0m\n",
+        engine.st.ctx,
         if o.auto { "si" } else { "no" }
     );
+    crate::tui::install_sigint();
+    let bar = crate::tui::StatusBar::new(
+        engine.live.clone(),
+        crate::tui::Info { model: model_name.to_string(), ctx: engine.st.ctx, device: device.into(), auto: o.auto, ..Default::default() },
+    );
+    let set_info = |f: &dyn Fn(&mut crate::tui::Info)| {
+        if let Some(b) = &bar {
+            f(&mut b.info.lock().unwrap());
+        }
+    };
     let stdin = std::io::stdin();
     loop {
         eprint!("\x1b[1;36m>>> \x1b[0m");
@@ -682,6 +694,8 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
             }
             "/auto" => {
                 o.auto = !o.auto;
+                let a = o.auto;
+                set_info(&|i| i.auto = a);
                 eprintln!("(aprobacion automatica: {})", if o.auto { "activada — el agente escribira y ejecutara sin preguntar" } else { "desactivada" });
                 continue;
             }
@@ -697,6 +711,12 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
             _ => {}
         }
         history.push(Message { role: "user".into(), content: line });
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::tui::INTERRUPT.store(false, Relaxed);
+        crate::tui::BUSY.store(1, Relaxed);
+        let turn_t0 = Instant::now();
+        let mut turn_tok = 0usize;
+        let mut turn_tools = 0usize;
         for step in 0..MAX_STEPS {
             let text = engine.template.render(&history, o.think, "");
             let prompt = engine.tok.encode(&text, true, true);
@@ -705,8 +725,10 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
             let st = engine.generate(GenRequest { prompt, max_tokens: o.max_tokens, sampler: sampler.clone(), stop: stop.clone() }, &mut |t| {
                 reply += t;
                 pr.feed(&reply);
-                true
+                !crate::tui::INTERRUPT.load(Relaxed)
             });
+            turn_tok += st.gen_tokens;
+            let interrupted = crate::tui::INTERRUPT.swap(false, Relaxed);
             if pr.shown > 0 {
                 let mut so = std::io::stdout().lock();
                 let _ = so.write_all(b"\x1b[0m");
@@ -730,6 +752,11 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 }
             }
             history.push(Message { role: "assistant".into(), content: stored });
+            if interrupted {
+                println!();
+                eprintln!("\x1b[33m(respuesta detenida)\x1b[0m");
+                break;
+            }
             let Some(c) = call else {
                 println!();
                 if !o.quiet {
@@ -745,7 +772,18 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 break;
             };
             eprintln!("\n\x1b[1;35m⚙ {}\x1b[0m", describe(&c));
+            turn_tools += 1;
+            let name = c.name.clone();
+            set_info(&|i| {
+                i.tool = name.clone();
+                i.tool_start = Some(Instant::now());
+            });
             let out = exec_tool(&c, o.auto);
+            set_info(&|i| i.tool.clear());
+            if crate::tui::INTERRUPT.swap(false, Relaxed) {
+                eprintln!("\x1b[33m(detenido)\x1b[0m");
+                break;
+            }
             let preview: String = out.lines().take(4).collect::<Vec<_>>().join("\n");
             eprintln!("\x1b[2m{}{}\x1b[0m", preview, if out.lines().count() > 4 { "\n…" } else { "" });
             history.push(match style {
@@ -756,7 +794,12 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 eprintln!("\x1b[33m(limite de {MAX_STEPS} pasos de herramientas alcanzado)\x1b[0m");
             }
         }
+        crate::tui::BUSY.store(0, Relaxed);
+        let dt = turn_t0.elapsed().as_secs_f64();
+        let summary = format!("último turno: {turn_tok} tok en {dt:.1}s{}", if turn_tools > 0 { format!(", {turn_tools} herramienta(s)") } else { String::new() });
+        set_info(&|i| i.last = summary.clone());
     }
+    drop(bar);
     Ok(())
 }
 

@@ -36,6 +36,35 @@ pub struct Engine {
     pub spec_draft: usize,
     cache: Vec<u32>,
     pub gpu: Option<crate::gpu::Gpu>,
+    /// Progreso en vivo de la generacion (para barras de estado en otros hilos).
+    pub live: std::sync::Arc<Live>,
+}
+
+/// Contadores atomicos del progreso de `generate`, legibles desde otro hilo.
+#[derive(Default)]
+pub struct Live {
+    /// 0 = inactivo, 1 = procesando el prompt, 2 = generando
+    pub phase: std::sync::atomic::AtomicU8,
+    pub prompt_tokens: std::sync::atomic::AtomicUsize,
+    pub cached_tokens: std::sync::atomic::AtomicUsize,
+    pub gen_tokens: std::sync::atomic::AtomicUsize,
+    /// tokens en la cache KV (contexto usado)
+    pub ctx_used: std::sync::atomic::AtomicUsize,
+    /// microsegundos desde `t0` en que empezo la fase actual
+    pub phase_start_us: std::sync::atomic::AtomicU64,
+    pub prompt_us: std::sync::atomic::AtomicU64,
+    pub t0: std::sync::OnceLock<Instant>,
+}
+
+impl Live {
+    pub fn now_us(&self) -> u64 {
+        self.t0.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+    fn set_phase(&self, ph: u8) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.phase_start_us.store(self.now_us(), Relaxed);
+        self.phase.store(ph, Relaxed);
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,7 +145,8 @@ impl Engine {
         }
         let st = if gpu.is_some() { State::new_light(&model, ctx) } else { State::new(&model, ctx, threads) };
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let e = Engine { model, tok, pool, st, template, name: name.to_string(), load_ms, spec_draft: o.spec_draft, cache: Vec::new(), gpu };
+        let e = Engine { model, tok, pool, st, template, name: name.to_string(), load_ms, spec_draft: o.spec_draft, cache: Vec::new(),
+            live: Default::default(), gpu };
         if o.verbose {
             e.print_info();
         }
@@ -211,6 +241,8 @@ impl Engine {
         stats.gen_tokens += 1;
         stats.tokens.push(tok);
         self.cache.push(tok);
+        self.live.gen_tokens.store(stats.gen_tokens, std::sync::atomic::Ordering::Relaxed);
+        self.live.ctx_used.store(self.cache.len(), std::sync::atomic::Ordering::Relaxed);
         em.pending += &em.dec.push(&self.tok, tok);
         let mut stop_hit = false;
         if !em.stop.is_empty() {
@@ -273,6 +305,14 @@ impl Engine {
         }
         stats.prompt_tokens = req.prompt.len();
         stats.cached_tokens = lcp;
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.live.prompt_tokens.store(req.prompt.len(), Relaxed);
+            self.live.cached_tokens.store(lcp, Relaxed);
+            self.live.gen_tokens.store(0, Relaxed);
+            self.live.ctx_used.store(lcp, Relaxed);
+            self.live.set_phase(1);
+        }
         // Repartir la VRAM para el contexto que va a usar esta peticion antes de
         // procesar el prompt (Ollama reserva su contexto entero al cargar).
         let gen_budget = if req.max_tokens == 0 { 512 } else { req.max_tokens };
@@ -282,6 +322,9 @@ impl Engine {
         self.fwd(&pr, lcp, 1);
         self.cache = req.prompt.clone();
         stats.prompt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.live.prompt_us.store((stats.prompt_ms * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);
+        self.live.ctx_used.store(self.cache.len(), std::sync::atomic::Ordering::Relaxed);
+        self.live.set_phase(2);
 
         let mut sampler = Sampler::new(req.sampler.clone());
         let mut em = Emitter { dec: StreamDecoder::default(), pending: String::new(), stop: &req.stop };
@@ -373,6 +416,7 @@ impl Engine {
             self.cache.pop();
         }
         stats.gen_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        self.live.set_phase(0);
         stats
     }
 }

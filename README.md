@@ -15,7 +15,7 @@ Binario único de ~1 MB · ~9.000 líneas · compila en ~20 s.
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # si no tienes Rust
 RUSTFLAGS="-C target-cpu=native" cargo install --git https://github.com/CerberusLD/CerberusCardinal --bin cardinal --root ~/.local
-cardinal            # abre el agente (pregunta el modelo la primera vez)
+cardinal            # menu: chatear, iniciar el servidor local o detener modelos
 ```
 
 (`~/.local/bin` debe estar en el `PATH`.) Desde un clon del repositorio: `./install.sh`.
@@ -34,10 +34,24 @@ cargo build --release      # binario en target/release/cardinal
 `.cargo/config.toml` compila con `target-cpu=native`: el binario usa exactamente las
 instrucciones SIMD de tu CPU (SSSE3/AVX/F16C, y AVX2/FMA si existen).
 
-## Cardinal: el agente
+## Cardinal: menú y agente
 
-`cardinal` (sin argumentos, o `cardinal agent <modelo>`) abre un chat en la consola con
-un modelo local que puede usar herramientas:
+`cardinal` sin argumentos muestra los modelos cargados y un menú:
+
+1. **Chatear con un modelo**: eliges el modelo (Enter = el último usado) y se abre el agente.
+2. **Iniciar el servidor de inferencia local** (API Ollama/OpenAI) en segundo plano, en el
+   puerto que elijas (por defecto 11435). Sigue funcionando al cerrar el menú.
+3. **Detener un modelo cargado**: servidores de Cardinal en segundo plano y modelos que
+   Ollama tenga en memoria (para liberar la VRAM).
+4. **Buscar actualizaciones**.
+
+En el chat, una **barra de estado fija** en la última línea muestra en tiempo real la fase
+(leyendo el prompt / generando / herramienta en ejecución), los tokens por segundo, los
+tokens generados, la velocidad del prompt, el contexto usado con una barra de llenado, el
+modelo y el dispositivo. Ctrl+C detiene la respuesta en curso; en el prompt, sale.
+(`CARDINAL_NO_BAR=1` la desactiva.)
+
+`cardinal agent <modelo>` abre el agente directamente. El modelo puede usar herramientas:
 
 | herramienta | qué hace |
 |---|---|

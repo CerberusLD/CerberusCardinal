@@ -13,6 +13,46 @@ extern "C" {
     fn mlock(addr: *const u8, len: usize) -> i32;
     fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
     fn sysconf(name: i32) -> i64;
+    fn isatty(fd: i32) -> i32;
+    fn ioctl(fd: i32, req: u64, ...) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+    fn _exit(code: i32) -> !;
+}
+
+/// ¿El descriptor es una terminal?
+pub fn is_tty(fd: i32) -> bool {
+    unsafe { isatty(fd) == 1 }
+}
+
+/// Tamano de la terminal (filas, columnas).
+pub fn term_size() -> Option<(u16, u16)> {
+    let mut ws = [0u16; 4];
+    let r = unsafe { ioctl(1, 0x5413, ws.as_mut_ptr()) }; // TIOCGWINSZ
+    (r == 0 && ws[0] > 0 && ws[1] > 0).then_some((ws[0], ws[1]))
+}
+
+/// Envia una senal a un proceso (15 = SIGTERM). Devuelve true si se entrego.
+pub fn send_signal(pid: i32, sig: i32) -> bool {
+    unsafe { kill(pid, sig) == 0 }
+}
+
+/// Instala un manejador para SIGINT (Ctrl+C).
+pub fn on_sigint(h: extern "C" fn(i32)) {
+    unsafe {
+        signal(2, h as usize);
+    }
+}
+
+/// Escritura y salida seguras dentro de un manejador de senales.
+pub fn raw_write(fd: i32, b: &[u8]) {
+    unsafe {
+        write(fd, b.as_ptr(), b.len());
+    }
+}
+pub fn raw_exit(code: i32) -> ! {
+    unsafe { _exit(code) }
 }
 
 const PROT_READ: i32 = 1;
