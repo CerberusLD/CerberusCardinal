@@ -1,0 +1,19 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compilar
+        run: cargo build --release --locked
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v2"
+      - name: Pruebas
+        run: cargo test --release --locked
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v2"
