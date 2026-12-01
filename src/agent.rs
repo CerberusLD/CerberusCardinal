@@ -1075,7 +1075,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
     let mut autocompact: Option<usize> = Some((engine.st.ctx * 3 / 4).max(1024));
     let mut base = vec![Message { role: "system".into(), content: system_prompt(style, o.system.as_deref(), None) }];
     let mut history = base.clone();
-    let device = if engine.gpu.is_some() { "GPU+CPU" } else { "CPU" };
+    let device = if engine.uses_gpu() { "GPU+CPU" } else { "CPU" };
     let ac = autocompact.map(|n| format!("{n} tok")).unwrap_or_else(|| "off".into());
     eprintln!(
         "\n\x1b[1;31m  ◆ Cardinal\x1b[0m  agente local · \x1b[1m{model_name}\x1b[0m · contexto {} · {device}\n\

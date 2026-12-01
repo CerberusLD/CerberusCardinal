@@ -44,6 +44,7 @@ CerberusCardinal {} — motor de inferencia LLM (GGUF) en Rust, cero dependencia
 
 USO:
   cardinal                                menu: chatear, iniciar el servidor local o detener modelos cargados
+  cardinal rapido                         chat rapido con el ultimo modelo y su ultima configuracion
   cardinal agent <modelo>                 agente: chat autonomo: busca/lee/escribe/archiva y ejecuta comandos (build/test sin preguntar)
   cardinal run   <modelo> [-p \"prompt\"]   chat simple, o una respuesta si se da -p
   cardinal serve <modelo> [--port 11435]   servidor compatible con Ollama y OpenAI
@@ -89,6 +90,7 @@ struct Args {
     threads: usize,
     ctx: usize,
     ctx_set: bool,
+    quick: bool,
     workdir: Option<String>,
     auto: bool,
     max_tokens: Option<usize>,
@@ -119,6 +121,7 @@ fn parse_args() -> Result<Args, String> {
         threads: engine::default_threads(),
         ctx: 4096,
         ctx_set: false,
+        quick: false,
         workdir: None,
         auto: false,
         max_tokens: None,
@@ -241,9 +244,24 @@ fn main() {
                 a.model = Some(m);
                 cmd_agent(a)
             }
+            menu::Choice::Quick(m) => {
+                let mut a = a;
+                a.model = Some(m);
+                a.quick = true;
+                cmd_agent(a)
+            }
             menu::Choice::Exit => Ok(()),
         },
         "agent" | "agente" => cmd_agent(a),
+        "quick" | "rapido" | "r" => match menu::last_model() {
+            Some(m) => {
+                let mut a = a;
+                a.model = Some(m);
+                a.quick = true;
+                cmd_agent(a)
+            }
+            None => Err("todavia no hay un ultimo modelo usado: ejecuta `cardinal` y elige uno".into()),
+        },
         "update" | "actualizar" => update::cmd(),
         "pull" | "descargar" => pull::cmd(a.model.as_deref()),
         "version" | "--version" => {
@@ -572,8 +590,14 @@ fn cmd_agent(mut a: Args) -> Result<(), String> {
     if !a.ctx_set {
         if let Some(s) = &saved { cfg = s.clone(); }
     }
-    // Antes de iniciar el chat: ajustar la configuracion o cargar la ultima usada.
-    let cfg = agent::pre_chat_cfg(&name, cfg, saved);
+    // Antes de iniciar el chat: ajustar la configuracion o cargar la ultima usada
+    // (el chat rapido usa directamente la ultima, sin preguntar).
+    let cfg = if a.quick {
+        eprintln!("\x1b[2mChat rapido: {name} · contexto {} · {} pasos de herramientas\x1b[0m", cfg.ctx, cfg.max_steps);
+        cfg
+    } else {
+        agent::pre_chat_cfg(&name, cfg, saved)
+    };
     if conf.set_agent_cfg(&name, &cfg).is_ok() {
         let _ = conf.save();
     }

@@ -1469,7 +1469,9 @@ fn qwen_plan(m: &Model, free: usize, o: &GpuOpts) -> Result<QPlan, String> {
     };
     let max_b = crate::model::MAX_BATCH;
     // buffers de activaciones y copias fijas del host
-    let fixed = (2 * max_b * c.dim + max_b * c.ffn + SPLIT_MAX * max_b * c.dim + 2 * LOGIT_ROWS * c.vocab) * 4 + 8192;
+    // la entrada de ssm_out (d_inner) puede ser mayor que dim (Qwen3.5 4B: 4096 frente a 2560)
+    let xw = c.dim.max(c.ssm.as_ref().map(|s| s.d_inner()).unwrap_or(0));
+    let fixed = (2 * max_b * xw + max_b * c.ffn + SPLIT_MAX * max_b * c.dim + 2 * LOGIT_ROWS * c.vocab) * 4 + 8192;
     let budget = free as i64 - (o.reserve_mb << 20) as i64 - fixed as i64;
     let ssm = ssm_bytes > 0 && budget >= (ffn_bytes(256) + out_bytes(256) + ssm_bytes) as i64;
     let sx = if ssm { ssm_bytes } else { 0 };
@@ -1641,7 +1643,9 @@ impl QwenGpu {
         let f_out = qwen_mv(&out_spec, &fns);
 
         let fbuf = |n: usize| -> Result<DevPtr, String> { cu.alloc(n * 4) };
-        let x = fbuf(max_b * dim)?;
+        // entrada compartida por FFN/logits (dim) y ssm_out (d_inner): el mayor de ambos
+        let xw = dim.max(ssm_din);
+        let x = fbuf(max_b * xw)?;
         let hb = fbuf(max_b * g)?;
         let y = fbuf(SPLIT_MAX * max_b * dim)?;
         let logits = fbuf(LOGIT_ROWS * gv)?;
@@ -1649,7 +1653,7 @@ impl QwenGpu {
         let dz = fbuf((max_b * ssm_din).max(1))?;
         let da = fbuf((max_b * ssm_nv).max(1))?;
         let db = fbuf((max_b * ssm_nv).max(1))?;
-        let hx = cu.host_alloc(max_b * dim * 4)?;
+        let hx = cu.host_alloc(max_b * xw * 4)?;
         let hy = cu.host_alloc(max_b * dim * 4)?;
         let hlog = cu.host_alloc(LOGIT_ROWS * gv * 4)?;
         let cpu = CpuPart::new(m, max_b, LOGIT_ROWS * (c.vocab - gv));

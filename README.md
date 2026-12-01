@@ -38,6 +38,9 @@ instrucciones SIMD de tu CPU (SSSE3/AVX/F16C, y AVX2/FMA si existen).
 
 `cardinal` sin argumentos muestra los modelos cargados y un menú:
 
+- **r — Chat rápido** (Enter): abre el agente con el último modelo usado y su última
+  configuración (contexto, pasos, tokens), sin preguntas. También `cardinal rapido`.
+
 1. **Chatear con un modelo**: eliges el modelo (Enter = el último usado) y se abre el agente.
 2. **Iniciar el servidor de inferencia local** (API Ollama/OpenAI) en segundo plano, en el
    puerto que elijas (por defecto 11435). Sigue funcionando al cerrar el menú.

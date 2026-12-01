@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 /// Lo que el usuario eligio para lanzar despues del menu.
 pub enum Choice {
     Agent(String),
+    /// chat rapido: ultimo modelo con su ultima configuracion, sin preguntas
+    Quick(String),
     Exit,
 }
 
@@ -104,7 +106,7 @@ pub fn read_line(prompt: &str) -> Option<String> {
     }
 }
 
-fn last_model() -> Option<String> {
+pub fn last_model() -> Option<String> {
     let base = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
     std::fs::read_to_string(base.join("cardinal").join("model")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
@@ -370,6 +372,21 @@ pub fn run() -> Choice {
         eprintln!("\n\x1b[1mModelos cargados\x1b[0m");
         show_loaded();
         eprintln!("\n\x1b[1m¿Qué quieres hacer?\x1b[0m");
+        // chat rapido con el ultimo modelo usado (si sigue disponible)
+        let quick = last_model().filter(|m| ollama::resolve(m).is_ok());
+        if let Some(m) = &quick {
+            let cfg = crate::config::Config::load().agent_cfg(m);
+            let det = match &cfg {
+                Some(c) => format!(
+                    "contexto {} · {} pasos · {}",
+                    c.ctx,
+                    c.max_steps,
+                    if c.max_tokens == 0 { "sin limite de tokens".to_string() } else { format!("max {} tokens", c.max_tokens) }
+                ),
+                None => "configuracion recomendada".into(),
+            };
+            eprintln!("  \x1b[1;36mr\x1b[0m  Chat rapido: \x1b[1m{m}\x1b[0m \x1b[2m({det})\x1b[0m");
+        }
         eprintln!("  \x1b[1;36m1\x1b[0m  Chatear con un modelo (agente con internet, archivos y comandos)");
         eprintln!("  \x1b[1;36m2\x1b[0m  Iniciar el servidor de inferencia local (API Ollama / OpenAI)");
         eprintln!("  \x1b[1;36m3\x1b[0m  Detener un modelo cargado");
@@ -377,8 +394,11 @@ pub fn run() -> Choice {
         eprintln!("  \x1b[1;36m5\x1b[0m  Ajustes (carpeta de modelos, carpeta de trabajo)");
         eprintln!("  \x1b[1;36m6\x1b[0m  Buscar actualizaciones");
         eprintln!("  \x1b[1;36m0\x1b[0m  Salir");
-        let Some(c) = read_line("Opcion [Enter = 1]: ") else { return Choice::Exit };
+        let prompt = if quick.is_some() { "Opcion [Enter = r]: " } else { "Opcion [Enter = 1]: " };
+        let Some(c) = read_line(prompt) else { return Choice::Exit };
+        let c = if c.is_empty() && quick.is_some() { "r".to_string() } else { c };
         match c.as_str() {
+            "r" | "R" if quick.is_some() => return Choice::Quick(quick.clone().unwrap()),
             "" | "1" => {
                 if let Some(m) = pick_model("¿Con qué modelo quieres chatear?") {
                     return Choice::Agent(m);

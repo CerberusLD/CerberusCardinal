@@ -194,6 +194,11 @@ impl Engine {
         }
     }
 
+    /// ¿Usa (o usara en la primera peticion) la GPU?
+    pub fn uses_gpu(&self) -> bool {
+        self.gpu.is_some() || self.use_qgpu || self.st.qgpu.is_some()
+    }
+
     /// Ejecuta el modelo (GPU+CPU o solo CPU). `mode`: 1 = logits del ultimo token, 2 = de todos.
     pub fn fwd(&mut self, tokens: &[u32], pos: usize, mode: u8) {
         match &mut self.gpu {
