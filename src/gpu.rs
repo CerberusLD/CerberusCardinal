@@ -2275,3 +2275,94 @@ impl Gpu {
         Ok(())
     }
 }
+
+// --------------------------------------------- prueba de kernels por tipo ----
+
+/// `cardinal gputest`: compara matvec/GEMM de la GPU con la referencia de la CPU
+/// para cada tipo de cuantizacion con datos aleatorios (b = 1, 2, 4, 8, 16, 100).
+pub fn kernel_selftest() -> Result<(), String> {
+    let cu = Cuda::load()?;
+    let (rows, cols) = (128usize, 1024usize);
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut ok_all = true;
+    for gty in [GType::Q4_K, GType::Q5_K, GType::Q6_K, GType::Q8_0, GType::Q4_0, GType::Q5_0] {
+        let ty = Ty::from_gtype(gty).ok_or("tipo sin GPU")?;
+        let rb = gty.row_bytes(cols);
+        let bb = gty.row_bytes(gty.block());
+        let mut data = vec![0u8; rows * rb];
+        data.iter_mut().for_each(|b| *b = rnd() as u8);
+        // escalas f16 pequenas y finitas
+        let d_off: &[usize] = match gty {
+            GType::Q4_K | GType::Q5_K => &[0, 2],
+            GType::Q6_K => &[208],
+            _ => &[0],
+        };
+        for blk in data.chunks_mut(bb) {
+            for &o in d_off {
+                let v = quant::f32_to_f16(0.001 + (rnd() % 1000) as f32 * 1e-5);
+                blk[o..o + 2].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut wf = vec![0f32; rows * cols];
+        for r in 0..rows {
+            quant::dequant_row(gty, &data[r * rb..(r + 1) * rb], &mut wf[r * cols..(r + 1) * cols]);
+        }
+        let (mut q, mut s) = (Vec::new(), Vec::new());
+        let nb = cols / ty.block();
+        ptx::repack(ty, &|r| &data[r * rb..(r + 1) * rb], 0, rows, 0, nb, &mut q, &mut s);
+        let dq = cu.alloc(q.len().max(16))?;
+        cu.htod(dq, &q)?;
+        let ds = cu.alloc(s.len().max(16))?;
+        if !s.is_empty() {
+            cu.htod(ds, &s)?;
+        }
+        let segs = vec![Seg { ty, rows, cols, xstride: cols, ostride: rows }];
+        let mut srcs = HashMap::new();
+        let spec = qwen_mv_spec(&mut srcs, format!("selftest_{}", ty as u8), segs, None);
+        let mut fns = HashMap::new();
+        for (n, src) in &srcs {
+            let m = cu.load_ptx_cached(&ptx::module(&[src.clone()]))?;
+            fns.insert(n.clone(), cu.function(m, n)?);
+        }
+        let mv = qwen_mv(&spec, &fns);
+        let maxb = 100usize;
+        let dx = cu.alloc((maxb + PAD) * cols * 4)?;
+        let dy = cu.alloc((maxb + PAD) * rows * 4)?;
+        let x: Vec<f32> = (0..(maxb + PAD) * cols).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+        cu.htod(dx, unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) })?;
+        let mut line = format!("{:<5}", gty.name());
+        for b in [1usize, 2, 4, 8, 16, 100] {
+            let (f, r, w, gm) = mv.pick4(b);
+            cu.launch(
+                f,
+                (rows.div_ceil(r) as u32, if gm > 0 { b.div_ceil(gm) as u32 } else { 1 }),
+                w,
+                &[Arg::U64(dq), Arg::U64(ds), Arg::U64(dy), Arg::U64(dx), Arg::U32(b as u32), Arg::U32(cols as u32), Arg::U32(0), Arg::U32(1)],
+            )?;
+            cu.sync()?;
+            let mut y = vec![0f32; b * rows];
+            cu.dtoh(unsafe { std::slice::from_raw_parts_mut(y.as_mut_ptr() as *mut u8, y.len() * 4) }, dy)?;
+            let mut err = 0f32;
+            let mut mag = 0f32;
+            for t in 0..b {
+                for r in 0..rows {
+                    let want = quant::dot_f32(&wf[r * cols..(r + 1) * cols], &x[t * cols..(t + 1) * cols]);
+                    err = err.max((y[t * rows + r] - want).abs());
+                    mag = mag.max(want.abs());
+                }
+            }
+            let rel = err / mag.max(1e-9);
+            let ok = rel < 1e-3;
+            ok_all &= ok;
+            line += &format!("  b={b}: {}{:.1e}", if ok { "" } else { "FALLO " }, rel);
+        }
+        println!("{line}");
+    }
+    if ok_all { Ok(()) } else { Err("algun kernel no coincide con la CPU".into()) }
+}

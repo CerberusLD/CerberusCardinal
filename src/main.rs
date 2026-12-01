@@ -260,6 +260,7 @@ fn main() {
         "tokenize" => cmd_tokenize(&a),
         "logprobs" => cmd_logprobs(&a),
         "gpubw" => cmd_gpubw(),
+        "gputest" => gpu::kernel_selftest(),
         "microbench" => {
             for (ty, rows, cols) in [(quant::GType::Q4_K, 6144, 2048), (quant::GType::Q6_K, 2048, 6144), (quant::GType::Q8_0, 2048, 2048)] {
                 for b in [1usize, 4, 64] {
@@ -328,6 +329,8 @@ fn cmd_logprobs(a: &Args) -> Result<(), String> {
     let mut l = load(a)?;
     let e = &mut l.engine;
     let ids = e.tok.encode(a.prompt.as_deref().unwrap_or(""), true, true);
+    // repartir la VRAM como en una peticion normal (crea tambien la GPU de Qwen3.5)
+    e.prepare(ids.len() + a.max_tokens.unwrap_or(12) + 1);
     let vocab = e.model.cfg.vocab;
     let chunk: usize = std::env::var("CERBERUS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(ids.len());
     let mut p0 = 0;

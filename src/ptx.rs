@@ -16,6 +16,8 @@ use std::fmt::Write;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Q4K,
+    /// Q5_K: como Q4_K (mismas escalas/minimos de 6 bits) + 1 bit alto por peso
+    Q5K,
     Q6K,
     Q8_0,
     Q4_0,
@@ -28,6 +30,7 @@ impl Ty {
         use crate::quant::GType as G;
         Some(match t {
             G::Q4_K => Ty::Q4K,
+            G::Q5_K => Ty::Q5K,
             G::Q6_K => Ty::Q6K,
             G::Q8_0 => Ty::Q8_0,
             G::Q4_0 => Ty::Q4_0,
@@ -39,7 +42,7 @@ impl Ty {
     /// Pesos por bloque de origen (granularidad de corte por columnas).
     pub fn block(self) -> usize {
         match self {
-            Ty::Q4K | Ty::Q6K => 256,
+            Ty::Q4K | Ty::Q5K | Ty::Q6K => 256,
             Ty::F16 => 8,
             _ => 32,
         }
@@ -48,6 +51,8 @@ impl Ty {
     pub fn qb(self) -> usize {
         match self {
             Ty::Q4K => 128,
+            // 128 B de nibbles + 32 B de bits altos reempaquetados (8 B por item)
+            Ty::Q5K => 160,
             Ty::Q6K => 192,
             Ty::Q8_0 => 32,
             Ty::Q4_0 => 16,
@@ -58,7 +63,7 @@ impl Ty {
     /// Bytes de escalas (region s) por bloque.
     pub fn sb(self) -> usize {
         match self {
-            Ty::Q4K => 16,
+            Ty::Q4K | Ty::Q5K => 16,
             Ty::Q6K => 20,
             Ty::F16 => 0,
             _ => 2,
@@ -67,7 +72,7 @@ impl Ty {
     /// Unidades de trabajo por fila (cada hilo de un warp toma una por vuelta).
     pub fn items(self, cols: usize) -> usize {
         match self {
-            Ty::Q4K | Ty::Q6K => cols / 256 * 4,
+            Ty::Q4K | Ty::Q5K | Ty::Q6K => cols / 256 * 4,
             Ty::F16 => cols / 8,
             _ => cols / 32 * 4,
         }
@@ -78,6 +83,7 @@ impl Ty {
 pub fn repack<'a>(ty: Ty, src_row: &dyn Fn(usize) -> &'a [u8], r0: usize, r1: usize, b0: usize, b1: usize, q: &mut Vec<u8>, s: &mut Vec<u8>) {
     let gb = match ty {
         Ty::Q4K => 144,
+        Ty::Q5K => 176,
         Ty::Q6K => 210,
         Ty::Q8_0 => 34,
         Ty::Q4_0 => 18,
@@ -89,7 +95,7 @@ pub fn repack<'a>(ty: Ty, src_row: &dyn Fn(usize) -> &'a [u8], r0: usize, r1: us
         for b in b0..b1 {
             let blk = &row[b * gb..(b + 1) * gb];
             match ty {
-                Ty::Q4K => {
+                Ty::Q4K | Ty::Q5K => {
                     // d, dmin + escalas/minimos de 6 bits reordenados: 3 bytes por item
                     // de 64 pesos [sc(2j) | sc(2j+1) | m(2j) | m(2j+1)]
                     s.extend_from_slice(&blk[0..4]);
@@ -100,7 +106,29 @@ pub fn repack<'a>(ty: Ty, src_row: &dyn Fn(usize) -> &'a [u8], r0: usize, r1: us
                         let v = s0 as u32 | (s1 as u32) << 6 | (m0 as u32) << 12 | (m1 as u32) << 18;
                         s.extend_from_slice(&v.to_le_bytes()[..3]);
                     }
-                    q.extend_from_slice(&blk[16..144]);
+                    if ty == Ty::Q4K {
+                        q.extend_from_slice(&blk[16..144]);
+                    } else {
+                        // Q5_K: [d dmin | sc 12 | qh 32 | qs 128]. Nibbles tal cual y, por item j
+                        // (64 pesos: grupo g=0 nibble bajo, g=1 alto), dos palabras de bits altos:
+                        // palabra wi/4, bit 8b + 2(wi%4) + g = bit alto del peso l = 4wi + b del grupo g.
+                        q.extend_from_slice(&blk[48..176]);
+                        let qh = &blk[16..48];
+                        for j in 0..4 {
+                            let mut hw = [0u32; 2];
+                            for wi in 0..8 {
+                                for g in 0..2 {
+                                    for b in 0..4 {
+                                        let l = 4 * wi + b;
+                                        let bit = (qh[l] >> (2 * j + g)) & 1;
+                                        hw[wi / 4] |= (bit as u32) << (8 * b + 2 * (wi % 4) + g);
+                                    }
+                                }
+                            }
+                            q.extend_from_slice(&hw[0].to_le_bytes());
+                            q.extend_from_slice(&hw[1].to_le_bytes());
+                        }
+                    }
                 }
                 Ty::Q6K => {
                     q.extend_from_slice(&blk[0..192]);
@@ -398,6 +426,16 @@ fn layout(ty: Ty) -> (usize, Vec<Run>, bool) {
             }
             (2, r, true)
         }
+        Ty::Q5K => {
+            // palabras ya combinadas (5 bits por byte): g*8 + wi
+            let mut r = vec![];
+            for g in 0..2 {
+                for wi in 0..8 {
+                    r.push(Run { group: g, off: 4 * wi, src: b(g * 8 + wi, 0, !0, 0, M) });
+                }
+            }
+            (2, r, true)
+        }
         Ty::Q6K => {
             let mut r = vec![];
             for kk in 0..4 {
@@ -472,6 +510,37 @@ fn item_setup(k: &mut K, ty: Ty, it: &str) -> Setup {
             let sel = k.r();
             em!(k, "mad.lo.u32 {sel}, {base}, 0x111, 0x210");
             Setup { cb: vec![c, c2], qoff: qoff.clone(), qoff2: qoff, soff, aux: vec![sel], pred: p }
+        }
+        Ty::Q5K => {
+            let c = k.r();
+            em!(k, "shl.b32 {c}, {it}, 6");
+            let c2 = k.r();
+            em!(k, "add.u32 {c2}, {c}, 32");
+            let sb = k.r();
+            em!(k, "shr.u32 {sb}, {it}, 2");
+            let j = k.r();
+            em!(k, "and.b32 {j}, {it}, 3");
+            // nibbles en sb*160 + 32j = 32(it + sb); bits altos en sb*160 + 128 + 8j
+            let t = k.r();
+            em!(k, "add.u32 {t}, {it}, {sb}");
+            let qoff = wide(k, &t, 32);
+            let hq = k.r();
+            em!(k, "mad.lo.u32 {hq}, {j}, 8, 128");
+            let hq2 = k.r();
+            em!(k, "mad.lo.u32 {hq2}, {sb}, 160, {hq}");
+            let qoff2 = wide(k, &hq2, 1);
+            let soff = wide(k, &sb, 16);
+            let p = k.p();
+            em!(k, "setp.ge.u32 {p}, {j}, 2");
+            let b3 = k.r();
+            em!(k, "mul.lo.u32 {b3}, {j}, 3");
+            let b4 = k.r();
+            em!(k, "sub.u32 {b4}, {b3}, 4");
+            let base = k.r();
+            em!(k, "selp.b32 {base}, {b4}, {b3}, {p}");
+            let sel = k.r();
+            em!(k, "mad.lo.u32 {sel}, {base}, 0x111, 0x210");
+            Setup { cb: vec![c, c2], qoff, qoff2, soff, aux: vec![sel], pred: p }
         }
         Ty::Q6K => {
             let sb = k.r();
@@ -575,6 +644,33 @@ fn small_u2f(k: &mut K, v: &str, magic: &str) -> String {
     r
 }
 
+/// Escalas y minimos (ya multiplicados por d / -dmin) de los 2 grupos de un item Q4_K/Q5_K.
+fn k4_scales(k: &mut K, su: &Setup, sa: &str, magic: &str) -> (Vec<Option<String>>, Vec<Option<String>>) {
+    let s = ld_v4(k, sa, 0);
+    let (d, dmin) = k.unpack_h2(&s[0]);
+    // escalas reempaquetadas: 24 bits por item [sc_a|sc_b|m_a|m_b] de 6 bits
+    let a = k.r();
+    em!(k, "selp.b32 {a}, {}, {}, {}", s[2], s[1], su.pred);
+    let b = k.r();
+    em!(k, "selp.b32 {b}, {}, {}, {}", s[3], s[2], su.pred);
+    let v = k.r();
+    em!(k, "prmt.b32 {v}, {a}, {b}, {}", su.aux[0]);
+    let fld = |k: &mut K, pos: u32| -> String {
+        let e = k.r();
+        em!(k, "bfe.u32 {e}, {v}, {pos}, 6");
+        small_u2f(k, &e, magic)
+    };
+    let (sa_, sb_, ma, mb) = (fld(k, 0), fld(k, 6), fld(k, 12), fld(k, 18));
+    let nd = k.f();
+    em!(k, "neg.f32 {nd}, {dmin}");
+    let mk = |k: &mut K, x: &str, y: &str| -> String {
+        let r = k.f();
+        em!(k, "mul.f32 {r}, {x}, {y}");
+        r
+    };
+    (vec![Some(mk(k, &d, &sa_)), Some(mk(k, &d, &sb_))], vec![Some(mk(k, &nd, &ma)), Some(mk(k, &nd, &mb))])
+}
+
 /// Carga las palabras de cuantos y calcula las escalas de una fila para el item.
 fn load_row(k: &mut K, ty: Ty, su: &Setup, qrow: &str, srow: &str, magic: &str) -> RowData {
     match ty {
@@ -592,30 +688,45 @@ fn load_row(k: &mut K, ty: Ty, su: &Setup, qrow: &str, srow: &str, magic: &str) 
             };
             let mut words = ld_v4(k, &qa, o0);
             words.extend(ld_v4(k, &qa, o1));
-            let s = ld_v4(k, &sa, 0);
-            let (d, dmin) = k.unpack_h2(&s[0]);
-            // escalas reempaquetadas: 24 bits por item [sc_a|sc_b|m_a|m_b] de 6 bits
-            let a = k.r();
-            em!(k, "selp.b32 {a}, {}, {}, {}", s[2], s[1], su.pred);
-            let b = k.r();
-            em!(k, "selp.b32 {b}, {}, {}, {}", s[3], s[2], su.pred);
-            let v = k.r();
-            em!(k, "prmt.b32 {v}, {a}, {b}, {}", su.aux[0]);
-            let fld = |k: &mut K, pos: u32| -> String {
-                let e = k.r();
-                em!(k, "bfe.u32 {e}, {v}, {pos}, 6");
-                small_u2f(k, &e, magic)
-            };
-            let (sa_, sb_, ma, mb) = (fld(k, 0), fld(k, 6), fld(k, 12), fld(k, 18));
-            let nd = k.f();
-            em!(k, "neg.f32 {nd}, {dmin}");
-            let mk = |k: &mut K, x: &str, y: &str| -> String {
-                let r = k.f();
-                em!(k, "mul.f32 {r}, {x}, {y}");
-                r
-            };
-            let scale = vec![Some(mk(k, &d, &sa_)), Some(mk(k, &d, &sb_))];
-            let negmin = vec![Some(mk(k, &nd, &ma)), Some(mk(k, &nd, &mb))];
+            let (scale, negmin) = k4_scales(k, su, &sa, magic);
+            RowData { words, scale, negmin }
+        }
+        Ty::Q5K => {
+            let qa = add64(k, qrow, &su.qoff);
+            let mut w = ld_v4(k, &qa, 0);
+            w.extend(ld_v4(k, &qa, 16));
+            let ha = add64(k, qrow, &su.qoff2);
+            let (h0, h1) = (k.r(), k.r());
+            em!(k, "ld.global.nc.v2.u32 {{{h0}, {h1}}}, [{ha}]");
+            let hw = [h0, h1];
+            let mut words = Vec::with_capacity(16);
+            for g in 0..2u32 {
+                for wi in 0..8usize {
+                    let lo = k.r();
+                    if g == 0 {
+                        em!(k, "and.b32 {lo}, {}, 0x0F0F0F0F", w[wi]);
+                    } else {
+                        let t = k.r();
+                        em!(k, "shr.u32 {t}, {}, 4", w[wi]);
+                        em!(k, "and.b32 {lo}, {t}, 0x0F0F0F0F");
+                    }
+                    // bit 8b + sh -> bit 8b + 4 (sin desbordar el byte 3)
+                    let sh = 2 * (wi as u32 % 4) + g;
+                    let hs = k.r();
+                    match sh {
+                        0..=3 => em!(k, "shl.b32 {hs}, {}, {}", hw[wi / 4], 4 - sh),
+                        4 => em!(k, "mov.b32 {hs}, {}", hw[wi / 4]),
+                        _ => em!(k, "shr.u32 {hs}, {}, {}", hw[wi / 4], sh - 4),
+                    }
+                    let hm = k.r();
+                    em!(k, "and.b32 {hm}, {hs}, 0x10101010");
+                    let v = k.r();
+                    em!(k, "or.b32 {v}, {lo}, {hm}");
+                    words.push(v);
+                }
+            }
+            let sa = add64(k, srow, &su.soff);
+            let (scale, negmin) = k4_scales(k, su, &sa, magic);
             RowData { words, scale, negmin }
         }
         Ty::Q6K => {
@@ -726,7 +837,7 @@ pub fn m15_on() -> bool {
 /// Desplazamiento (q - off) que resta cada tipo; None si el tipo no admite el truco m15.
 fn m15_off(ty: Ty) -> Option<f32> {
     match ty {
-        Ty::Q4K => Some(0.0),
+        Ty::Q4K | Ty::Q5K => Some(0.0),
         Ty::Q4_0 => Some(8.0),
         Ty::Q5_0 => Some(16.0),
         Ty::Q6K => Some(32.0),
@@ -1206,7 +1317,8 @@ fn deq8(k: &mut K, ty: Ty, qrow: &str, srow: &str, c0: &str, magic: &str) -> Vec
         a
     };
     match ty {
-        Ty::Q4K => {
+        Ty::Q4K | Ty::Q5K => {
+            let q5 = ty == Ty::Q5K;
             let sb = k.r();
             em!(k, "shr.u32 {sb}, {c0}, 8");
             let cs = k.r();
@@ -1218,15 +1330,44 @@ fn deq8(k: &mut K, ty: Ty, qrow: &str, srow: &str, c0: &str, magic: &str) -> Vec
             let o = k.r();
             em!(k, "and.b32 {o}, {cs}, 31");
             let qo = k.r();
-            em!(k, "mad.lo.u32 {qo}, {sb}, 128, {o}");
+            em!(k, "mad.lo.u32 {qo}, {sb}, {}, {o}", if q5 { 160 } else { 128 });
             let qo2 = k.r();
             em!(k, "mad.lo.u32 {qo2}, {j}, 32, {qo}");
             let qa = k.addr(qrow, &qo2, 1);
             let (w0, w1) = ld2(k, &qa);
             let sh = k.r();
             em!(k, "shl.b32 {sh}, {u}, 2");
-            let n0 = and_sh(k, &w0, &sh, 0x0F0F0F0F);
-            let n1 = and_sh(k, &w1, &sh, 0x0F0F0F0F);
+            let mut n0 = and_sh(k, &w0, &sh, 0x0F0F0F0F);
+            let mut n1 = and_sh(k, &w1, &sh, 0x0F0F0F0F);
+            if q5 {
+                // bits altos: palabra o/16 del item j; para el peso wi = o/4 (+1), desplazamiento 2(wi%4) + u
+                let hq = k.r();
+                em!(k, "mad.lo.u32 {hq}, {sb}, 160, 128");
+                let hq2 = k.r();
+                em!(k, "mad.lo.u32 {hq2}, {j}, 8, {hq}");
+                let hw = k.r();
+                em!(k, "shr.u32 {hw}, {o}, 4");
+                let hq3 = k.r();
+                em!(k, "mad.lo.u32 {hq3}, {hw}, 4, {hq2}");
+                let ha = k.addr(qrow, &hq3, 1);
+                let h = k.r();
+                em!(k, "ld.global.nc.u32 {h}, [{ha}]");
+                // (o/4) % 4 = (o >> 2) & 3 -> desplazamiento base 2*((o>>2)&3) + u
+                let wm = k.r();
+                em!(k, "bfe.u32 {wm}, {o}, 2, 2");
+                let s0 = k.r();
+                em!(k, "mad.lo.u32 {s0}, {wm}, 2, {u}");
+                let s1 = k.r();
+                em!(k, "add.u32 {s1}, {s0}, 2");
+                for (n, sh_) in [(&mut n0, &s0), (&mut n1, &s1)] {
+                    let hb = and_sh(k, &h, sh_, 0x01010101);
+                    let h4 = k.r();
+                    em!(k, "shl.b32 {h4}, {hb}, 4");
+                    let v = k.r();
+                    em!(k, "or.b32 {v}, {n}, {h4}");
+                    *n = v;
+                }
+            }
             let sa = k.addr(srow, &sb, 16);
             let s: Vec<String> = (0..4).map(|_| k.r()).collect();
             em!(k, "ld.global.nc.v4.u32 {{{}, {}, {}, {}}}, [{sa}]", s[0], s[1], s[2], s[3]);

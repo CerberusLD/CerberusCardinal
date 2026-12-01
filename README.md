@@ -146,7 +146,7 @@ se aplican automáticamente.
   recurrentes Gated DeltaNet + atención con compuerta; FFN, logits y proyecciones Gated
   DeltaNet en la GPU, atención y recurrencia en la CPU, con instantáneas del estado
   recurrente para reutilizar la conversación entre turnos).
-- **Cuantizaciones:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K.
+- **Cuantizaciones:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K (en GPU: Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, F16; `cardinal gputest` compara cada kernel con la CPU).
 - **Tokenizadores:** BPE de bytes (GPT-2 / Qwen / Llama 3) y SentencePiece (Llama 2, Gemma),
   leídos del propio GGUF. Verificado token a token contra una implementación de referencia.
 - **Plantillas de chat:** ChatML (con modo sin razonamiento de Qwen3), ChatML de ifm
