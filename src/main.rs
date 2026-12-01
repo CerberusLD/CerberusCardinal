@@ -628,7 +628,9 @@ fn cmd_serve(a: &Args) -> Result<(), String> {
         sampler: l.sampler,
         stop: l.stop,
         system: l.system,
-        think: if a.no_think { Some(false) } else { None },
+        // Por defecto sin razonamiento: los clientes API (OpenCode, etc.) esperan
+        // respuestas limpias y rapidas. --no-think sigue forzando Some(false).
+        think: Some(false),
         max_tokens: a.max_tokens.unwrap_or(0),
     };
     let addr = format!("{}:{}", a.host, a.port);

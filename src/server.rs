@@ -336,24 +336,23 @@ fn api_generate(s: &mut TcpStream, sh: &Shared, body: &Json) -> std::io::Result<
         msgs.push(Message { role: "user".into(), content: prompt.to_string() });
         e.template.render(&msgs, think_of(body, &sh.defaults), "")
     };
+    let mut out = String::new();
+    let (st, load) = run_gen(sh, &text, sampler, stop, max, &mut |t| {
+        out += t;
+        true
+    });
+    let cleaned = strip_think(&out);
     if stream {
         let mut ch = Chunked::start(s, "application/x-ndjson")?;
-        let (st, load) = run_gen(sh, &text, sampler, stop, max, &mut |t| {
-            let j = obj(vec![("model", model.clone().into()), ("created_at", iso_now().into()), ("response", t.into()), ("done", false.into())]);
-            ch.send(&(j.dump() + "\n"))
-        });
+        let j = obj(vec![("model", model.clone().into()), ("created_at", iso_now().into()), ("response", cleaned.clone().into()), ("done", false.into())]);
+        ch.send(&(j.dump() + "\n"));
         let mut f = vec![("model", model.clone().into()), ("created_at", iso_now().into()), ("response", "".into()), ("done", true.into())];
         f.extend(stats_fields(&st, t0.elapsed().as_secs_f64() * 1000.0, load));
         ch.send(&(obj(f).dump() + "\n"));
         ch.end();
         Ok(())
     } else {
-        let mut out = String::new();
-        let (st, load) = run_gen(sh, &text, sampler, stop, max, &mut |t| {
-            out += t;
-            true
-        });
-        let mut f = vec![("model", model.into()), ("created_at", iso_now().into()), ("response", out.into()), ("done", true.into())];
+        let mut f = vec![("model", model.into()), ("created_at", iso_now().into()), ("response", cleaned.into()), ("done", true.into())];
         f.extend(stats_fields(&st, t0.elapsed().as_secs_f64() * 1000.0, load));
         json_resp(s, 200, &obj(f))
     }
@@ -380,27 +379,155 @@ fn api_chat(s: &mut TcpStream, sh: &Shared, body: &Json) -> std::io::Result<()> 
     }
     let text = build_chat_prompt(sh, msgs, think_of(body, &sh.defaults));
     let msg = |c: &str| obj(vec![("role", "assistant".into()), ("content", c.into())]);
+    let mut out = String::new();
+    let (st, load) = run_gen(sh, &text, sampler, stop, max, &mut |t| {
+        out += t;
+        true
+    });
+    let cleaned = strip_think(&out);
     if stream {
         let mut ch = Chunked::start(s, "application/x-ndjson")?;
-        let (st, load) = run_gen(sh, &text, sampler, stop, max, &mut |t| {
-            let j = obj(vec![("model", model.clone().into()), ("created_at", iso_now().into()), ("message", msg(t)), ("done", false.into())]);
-            ch.send(&(j.dump() + "\n"))
-        });
+        let j = obj(vec![("model", model.clone().into()), ("created_at", iso_now().into()), ("message", msg(&cleaned)), ("done", false.into())]);
+        ch.send(&(j.dump() + "\n"));
         let mut f = vec![("model", model.clone().into()), ("created_at", iso_now().into()), ("message", msg("")), ("done", true.into())];
         f.extend(stats_fields(&st, t0.elapsed().as_secs_f64() * 1000.0, load));
         ch.send(&(obj(f).dump() + "\n"));
         ch.end();
         Ok(())
     } else {
-        let mut out = String::new();
-        let (st, load) = run_gen(sh, &text, sampler, stop, max, &mut |t| {
-            out += t;
-            true
-        });
-        let mut f = vec![("model", model.into()), ("created_at", iso_now().into()), ("message", msg(&out)), ("done", true.into())];
+        let mut f = vec![("model", model.into()), ("created_at", iso_now().into()), ("message", msg(&cleaned)), ("done", true.into())];
         f.extend(stats_fields(&st, t0.elapsed().as_secs_f64() * 1000.0, load));
         json_resp(s, 200, &obj(f))
     }
+}
+
+/// Quita bloques <think>...</think> (incluidos los no cerrados) del texto generado.
+fn strip_think(s: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    loop {
+        match s[i..].find("<think>") {
+            Some(pos) => {
+                out.push_str(&s[i..i + pos]);
+                let after = i + pos + "<think>".len();
+                match s[after..].find("</think>") {
+                    Some(end) => { i = after + end + "</think>".len(); }
+                    None => break,
+                }
+            }
+            None => { out.push_str(&s[i..]); break; }
+        }
+    }
+    out
+}
+
+/// Extrae llamadas a herramientas del texto. Devuelve (lista de tool_calls en formato
+/// OpenAI, texto limpio sin los bloques de llamada).
+fn parse_tool_calls(s: &str) -> (Vec<Json>, String) {
+    let mut calls: Vec<Json> = Vec::new();
+    let mut clean = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        // localizar siguiente <tool_call>
+        let Some(rel) = s[i..].find("<tool_call>") else {
+            clean.push_str(&s[i..]);
+            break;
+        };
+        clean.push_str(&s[i..i + rel]);
+        let start = i + rel + "<tool_call>".len();
+        // buscar cierre
+        let end_rel = s[start..].find("</tool_call>");
+        let (block, consumed) = match end_rel {
+            Some(er) => (&s[start..start + er], start + er + "</tool_call>".len()),
+            None => (&s[start..], s.len()),
+        };
+        // intentar Hermes/JSON
+        let trimmed = block.trim();
+        if let Ok(j) = Json::parse(trimmed) {
+            // forma {"name":..., "arguments":...} o {"function":{"name":...,"arguments":...}}
+            let (name, args) = if let Some(f) = j.get("function") {
+                (f.get("name").and_then(|v| v.str()).unwrap_or("").to_string(),
+                 f.get("arguments").cloned().unwrap_or(Json::Obj(std::collections::BTreeMap::new())))
+            } else {
+                (j.get("name").and_then(|v| v.str()).unwrap_or("").to_string(),
+                 j.get("arguments").cloned().unwrap_or(Json::Obj(std::collections::BTreeMap::new())))
+            };
+            if !name.is_empty() {
+                let args_str = match args {
+                    Json::Str(x) => x,
+                    other => other.dump(),
+                };
+                let idx = calls.len();
+                calls.push(obj(vec![
+                    ("id", format!("call_{}", idx + 1).into()),
+                    ("type", "function".into()),
+                    ("function", obj(vec![("name", name.into()), ("arguments", args_str.into())])),
+                ]));
+            }
+        } else {
+            // formato XML de Cardinal: <function=NAME> ... <parameter=KEY> VAL </parameter> ...
+            // extraer nombre
+            let mut name = String::new();
+            if let Some(fr) = block.find("<function=") {
+                let after = fr + "<function=".len();
+                // hasta '>' o newline
+                let rest = &block[after..];
+                let endn = rest.find(|c: char| c == '>' || c == '\n' || c == ' ').unwrap_or(rest.len());
+                name = rest[..endn].trim().to_string();
+            }
+            if !name.is_empty() {
+                // extraer parametros
+                let mut args_map: std::collections::BTreeMap<String, Json> = std::collections::BTreeMap::new();
+                let mut search = 0usize;
+                while let Some(pr) = block[search..].find("<parameter=") {
+                    let pstart = search + pr + "<parameter=".len();
+                    let rest = &block[pstart..];
+                    let keyend = rest.find('>').unwrap_or(rest.len());
+                    let key = rest[..keyend].trim().to_string();
+                    let vstart = pstart + keyend + 1;
+                    // buscar </parameter>
+                    let vrel = block[vstart..].find("</parameter>").unwrap_or(block.len() - vstart);
+                    let val = block[vstart..vstart + vrel].trim().to_string();
+                    if !key.is_empty() {
+                        args_map.insert(key, val.into());
+                    }
+                    search = vstart + vrel;
+                }
+                let args_str = Json::Obj(args_map).dump();
+                let idx = calls.len();
+                calls.push(obj(vec![
+                    ("id", format!("call_{}", idx + 1).into()),
+                    ("type", "function".into()),
+                    ("function", obj(vec![("name", name.into()), ("arguments", args_str.into())])),
+                ]));
+            } else {
+                // no se pudo parsear: dejar el bloque en el texto
+                clean.push_str(&s[i + rel..consumed]);
+                i = consumed;
+                continue;
+            }
+        }
+        i = consumed;
+    }
+    (calls, clean)
+}
+
+/// Construye un bloque de texto describiendo las herramientas disponibles para inyectar
+/// en el prompt del sistema.
+fn tools_prompt(body: &Json) -> Option<String> {
+    let tools = body.get("tools").and_then(|v| v.arr())?;
+    if tools.is_empty() { return None; }
+    let mut s = String::from("\n\nYou have access to the following tools. To call a tool, output a <tool_call> block containing a JSON object with \"name\" and \"arguments\" (arguments as an object). You may call multiple tools.\n\nAvailable tools:\n");
+    for t in tools {
+        let f = t.get("function").unwrap_or(t);
+        let name = f.get("name").and_then(|v| v.str()).unwrap_or("");
+        let desc = f.get("description").and_then(|v| v.str()).unwrap_or("");
+        let params = f.get("parameters").map(|p| p.dump()).unwrap_or_else(|| "{}".into());
+        s.push_str(&format!("- {}: {}
+  parameters: {}
+", name, desc, params));
+    }
+    Some(s)
 }
 
 fn openai_chat(s: &mut TcpStream, sh: &Shared, body: &Json, chat: bool) -> std::io::Result<()> {
@@ -409,20 +536,41 @@ fn openai_chat(s: &mut TcpStream, sh: &Shared, body: &Json, chat: bool) -> std::
     let model = sh.model_name.clone();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let id = format!("chatcmpl-{created}");
+    // mensajes + inyeccion de herramientas
+    let mut msgs = parse_messages(body);
+    if let Some(tp) = tools_prompt(body) {
+        // anadir al mensaje de sistema existente o crear uno
+        if let Some(sys) = msgs.iter_mut().find(|m| m.role == "system") {
+            sys.content.push_str(&tp);
+        } else {
+            msgs.insert(0, Message { role: "system".into(), content: tp.trim_start().to_string() });
+        }
+    }
     let text = if chat {
-        build_chat_prompt(sh, parse_messages(body), think_of(body, &sh.defaults))
+        build_chat_prompt(sh, msgs, think_of(body, &sh.defaults))
     } else {
         body.get("prompt").and_then(|v| v.str()).unwrap_or("").to_string()
     };
     let object = if chat { "chat.completion" } else { "text_completion" };
     let finish = |r: &str| if r == "length" { "length" } else { "stop" };
+    // generar (siempre se acumula para poder limpiar <think> y parsear tool calls)
+    let mut out = String::new();
+    let (st, _) = run_gen(sh, &text, sampler, stop, max, &mut |t| {
+        out += t;
+        true
+    });
+    let cleaned = strip_think(&out);
+    let (tool_calls, content) = parse_tool_calls(&cleaned);
+    let has_tools = !tool_calls.is_empty();
+    let finish_reason = if has_tools { "tool_calls" } else { finish(st.stop_reason) };
     if stream {
         let mut ch = Chunked::start(s, "text/event-stream")?;
-        let (st, _) = run_gen(sh, &text, sampler, stop, max, &mut |t| {
+        // contenido limpio
+        if !content.trim().is_empty() {
             let choice = if chat {
-                obj(vec![("index", 0usize.into()), ("delta", obj(vec![("role", "assistant".into()), ("content", t.into())])), ("finish_reason", Json::Null)])
+                obj(vec![("index", 0usize.into()), ("delta", obj(vec![("role", "assistant".into()), ("content", content.clone().into())])), ("finish_reason", Json::Null)])
             } else {
-                obj(vec![("index", 0usize.into()), ("text", t.into()), ("finish_reason", Json::Null)])
+                obj(vec![("index", 0usize.into()), ("text", content.clone().into()), ("finish_reason", Json::Null)])
             };
             let j = obj(vec![
                 ("id", id.clone().into()),
@@ -431,12 +579,29 @@ fn openai_chat(s: &mut TcpStream, sh: &Shared, body: &Json, chat: bool) -> std::
                 ("model", model.clone().into()),
                 ("choices", Json::Arr(vec![choice])),
             ]);
-            ch.send(&format!("data: {}\n\n", j.dump()))
-        });
+            ch.send(&format!("data: {}\n\n", j.dump()));
+        }
+        // tool calls
+        if has_tools {
+            let tc_json = Json::Arr(tool_calls.clone());
+            let choice = if chat {
+                obj(vec![("index", 0usize.into()), ("delta", obj(vec![("tool_calls", tc_json)])), ("finish_reason", Json::Null)])
+            } else {
+                obj(vec![("index", 0usize.into()), ("text", "".into()), ("finish_reason", Json::Null)])
+            };
+            let j = obj(vec![
+                ("id", id.clone().into()),
+                ("object", format!("{object}.chunk").into()),
+                ("created", created.into()),
+                ("model", model.clone().into()),
+                ("choices", Json::Arr(vec![choice])),
+            ]);
+            ch.send(&format!("data: {}\n\n", j.dump()));
+        }
         let choice = if chat {
-            obj(vec![("index", 0usize.into()), ("delta", obj(vec![])), ("finish_reason", finish(st.stop_reason).into())])
+            obj(vec![("index", 0usize.into()), ("delta", obj(vec![])), ("finish_reason", finish_reason.into())])
         } else {
-            obj(vec![("index", 0usize.into()), ("text", "".into()), ("finish_reason", finish(st.stop_reason).into())])
+            obj(vec![("index", 0usize.into()), ("text", "".into()), ("finish_reason", finish_reason.into())])
         };
         let j = obj(vec![
             ("id", id.clone().into()),
@@ -449,15 +614,14 @@ fn openai_chat(s: &mut TcpStream, sh: &Shared, body: &Json, chat: bool) -> std::
         ch.end();
         Ok(())
     } else {
-        let mut out = String::new();
-        let (st, _) = run_gen(sh, &text, sampler, stop, max, &mut |t| {
-            out += t;
-            true
-        });
         let choice = if chat {
-            obj(vec![("index", 0usize.into()), ("message", obj(vec![("role", "assistant".into()), ("content", out.into())])), ("finish_reason", finish(st.stop_reason).into())])
+            let mut m = vec![("role", "assistant".into()), ("content", content.into())];
+            if has_tools {
+                m.push(("tool_calls", Json::Arr(tool_calls)));
+            }
+            obj(vec![("index", 0usize.into()), ("message", obj(m)), ("finish_reason", finish_reason.into())])
         } else {
-            obj(vec![("index", 0usize.into()), ("text", out.into()), ("finish_reason", finish(st.stop_reason).into())])
+            obj(vec![("index", 0usize.into()), ("text", content.into()), ("finish_reason", finish_reason.into())])
         };
         json_resp(
             s,
