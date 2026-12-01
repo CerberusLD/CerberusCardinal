@@ -363,7 +363,7 @@ impl GpuRunner {
         let mut qv: Vec<u8> = Vec::new();
         let mut sv: Vec<u8> = Vec::new();
         let mut upload = |cu: &Cuda, ar: &mut Arena, w: &W, r1: usize, c1: usize| -> Result<GT, String> {
-            let ty = Ty::from_gtype(w.ty).unwrap();
+            let ty = ty_of(w)?;
             qv.clear();
             sv.clear();
             ptx::repack(ty, &|r| w.row(r), 0, r1, 0, c1 / ty.block(), &mut qv, &mut sv);
@@ -427,14 +427,14 @@ impl GpuRunner {
                 let mut blob: Vec<u8> = vec![];
                 let mut offs = [0u64; 6];
                 for (i, (w, rows, b0, b1, r0)) in [
-                    (&ly.w_gate, c.ffn, 0, c.dim / Ty::from_gtype(ly.w_gate.ty).unwrap().block(), g),
-                    (&ly.w_up, c.ffn, 0, c.dim / Ty::from_gtype(ly.w_up.ty).unwrap().block(), g),
-                    (&ly.w_down, c.dim, g / Ty::from_gtype(ly.w_down.ty).unwrap().block(), c.ffn / Ty::from_gtype(ly.w_down.ty).unwrap().block(), 0),
+                    (&ly.w_gate, c.ffn, 0, c.dim / ty_of(&ly.w_gate)?.block(), g),
+                    (&ly.w_up, c.ffn, 0, c.dim / ty_of(&ly.w_up)?.block(), g),
+                    (&ly.w_down, c.dim, g / ty_of(&ly.w_down)?.block(), c.ffn / ty_of(&ly.w_down)?.block(), 0),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    let ty = Ty::from_gtype(w.ty).unwrap();
+                    let ty = ty_of(w)?;
                     let (mut q, mut sv2) = (vec![], vec![]);
                     ptx::repack(ty, &|r| w.row(r), r0, rows, b0, b1, &mut q, &mut sv2);
                     offs[2 * i] = blob.len() as u64;
@@ -1436,7 +1436,8 @@ struct QPlan {
 fn qwen_plan(m: &Model, free: usize, o: &GpuOpts) -> Result<QPlan, String> {
     let c = &m.cfg;
     let tb = |w: &W, rows: usize, cols: usize| -> usize {
-        let ty = Ty::from_gtype(w.ty).unwrap();
+        // tipos no soportados en GPU no deben colapsar el plan: se valida con ty_of antes
+        let ty = Ty::from_gtype(w.ty).unwrap_or(Ty::F16);
         let (a, b) = tensor_bytes(ty, rows, cols);
         al(a) + al(b)
     };
@@ -1525,7 +1526,7 @@ impl QwenGpu {
         let mut qv: Vec<u8> = Vec::new();
         let mut sv: Vec<u8> = Vec::new();
         let mut upload = |cu: &Cuda, ar: &mut Arena, w: &W, rows: usize, cols: usize| -> Result<GT, String> {
-            let ty = Ty::from_gtype(w.ty).unwrap();
+            let ty = ty_of(w)?;
             qv.clear();
             sv.clear();
             ptx::repack(ty, &|r| w.row(r), 0, rows, 0, cols / ty.block(), &mut qv, &mut sv);
@@ -1880,7 +1881,7 @@ fn streaming_enabled() -> bool {
 
 /// Bytes (alineados) de las columnas [c0, c1) de `rows` filas reempaquetadas.
 fn tb_cols(w: &W, rows: usize, c0: usize, c1: usize) -> usize {
-    let ty = Ty::from_gtype(w.ty).unwrap();
+    let ty = Ty::from_gtype(w.ty).unwrap_or(Ty::F16);
     let _ = c0;
     let (a, b) = tensor_bytes(ty, rows, c1 - c0);
     al(a) + al(b)
@@ -2035,7 +2036,8 @@ fn plan_x(m: &Model, ctx: usize, hcap: usize, free: usize, o: &GpuOpts, apx_firs
     let kvd = c.n_kv * hd;
     // ---------------- plan de VRAM ----------------
     let tb = |w: &W, rows: usize, cols: usize| -> usize {
-        let (a, b) = tensor_bytes(Ty::from_gtype(w.ty).unwrap(), rows, cols);
+        let ty = Ty::from_gtype(w.ty).unwrap_or(Ty::F16);
+        let (a, b) = tensor_bytes(ty, rows, cols);
         al(a) + al(b)
     };
     let attn_total: usize = m.layers.iter().map(|ly| tb(&ly.wq, ly.wq.rows, ly.wq.cols) + tb(&ly.wk, ly.wk.rows, ly.wk.cols) + tb(&ly.wv, ly.wv.rows, ly.wv.cols) + tb(&ly.wo, ly.wo.rows, ly.wo.cols)).sum();
