@@ -38,6 +38,34 @@ pub struct Config {
     pub attn_softcap: f32,
     pub final_softcap: f32,
     pub attn_scale: f32,
+    /// Qwen3.5: la proyeccion Q incluye una compuerta por cabeza (sigmoid) para la salida de atencion.
+    pub q_gate: bool,
+    /// Capas recurrentes Gated DeltaNet (Qwen3.5); None en modelos solo de atencion.
+    pub ssm: Option<SsmCfg>,
+    /// Indice de cada capa en la cache KV (las capas recurrentes no ocupan sitio).
+    pub kv_slot: Vec<usize>,
+    pub n_kv_layers: usize,
+}
+
+/// Hiperparametros de las capas Gated DeltaNet.
+#[derive(Clone, Debug)]
+pub struct SsmCfg {
+    pub conv_k: usize,
+    /// cabezas de K/Q (grupos) y de V
+    pub nk: usize,
+    pub nv: usize,
+    /// dimension por cabeza (estado de nv x dk x dv)
+    pub dk: usize,
+    pub dv: usize,
+}
+
+impl SsmCfg {
+    pub fn channels(&self) -> usize {
+        2 * self.nk * self.dk + self.nv * self.dv
+    }
+    pub fn d_inner(&self) -> usize {
+        self.nv * self.dv
+    }
 }
 
 impl Config {
@@ -105,6 +133,22 @@ pub struct Layer {
     pub(crate) w_up: W,
     pub(crate) w_down: W,
     pub(crate) post_ffn_norm: Option<Vec<f32>>,
+    pub(crate) ssm: Option<SsmLayer>,
+}
+
+/// Pesos de una capa Gated DeltaNet.
+pub struct SsmLayer {
+    pub(crate) wqkv: W,
+    pub(crate) wz: W,
+    pub(crate) w_alpha: W,
+    pub(crate) w_beta: W,
+    /// [canal][k] del conv1d causal
+    pub(crate) conv: Vec<f32>,
+    pub(crate) dt_bias: Vec<f32>,
+    /// -exp(A_log)
+    pub(crate) a: Vec<f32>,
+    pub(crate) norm: Vec<f32>,
+    pub(crate) wout: W,
 }
 
 pub struct Model {
@@ -129,7 +173,7 @@ impl Model {
     pub fn load(path: &Path) -> Result<Model> {
         let gguf = Gguf::open(path)?;
         let arch = gguf.arch().to_string();
-        let supported = ["llama", "mistral", "qwen2", "qwen3", "gemma2", "gemma3", "granite", "internlm2", "k2-horizon"];
+        let supported = ["llama", "mistral", "qwen2", "qwen3", "qwen35", "gemma2", "gemma3", "granite", "internlm2", "k2-horizon"];
         if !supported.contains(&arch.as_str()) {
             return Err(format!(
                 "arquitectura '{arch}' aun no soportada (soportadas: {})",
@@ -150,7 +194,7 @@ impl Model {
         let n_rot = arch_key(&gguf, &arch, "rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
         let ctx_train = arch_key(&gguf, &arch, "context_length").map(|v| v as usize).unwrap_or(4096);
         let gemma = arch.starts_with("gemma");
-        let rope_neox = matches!(arch.as_str(), "qwen2" | "qwen3" | "gemma2" | "gemma3" | "k2-horizon");
+        let rope_neox = matches!(arch.as_str(), "qwen2" | "qwen3" | "qwen35" | "gemma2" | "gemma3" | "k2-horizon");
         let mut rope_scale = 1.0f32;
         match gguf.get_str(&format!("{arch}.rope.scaling.type")) {
             Some("linear") => {
@@ -204,12 +248,70 @@ impl Model {
         let output_norm = vecf("output_norm.weight")?;
         let rope_freqs = opt("rope_freqs.weight");
 
+        let qwen35 = arch == "qwen35";
+        let ssm_cfg = if qwen35 {
+            Some(SsmCfg {
+                conv_k: req("ssm.conv_kernel")?,
+                nk: req("ssm.group_count")?,
+                nv: req("ssm.time_step_rank")?,
+                dk: req("ssm.state_size")?,
+                dv: req("ssm.inner_size")? / req("ssm.time_step_rank")?,
+            })
+        } else {
+            None
+        };
         let mut layers = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
             let p = |s: &str| format!("blk.{l}.{s}");
+            if qwen35 && gguf.tensors.contains_key(&p("attn_qkv.weight")) {
+                // capa recurrente: los campos de atencion apuntan a pesos validos pero no se usan
+                let wqkv = t(&p("attn_qkv.weight"))?;
+                let sc = ssm_cfg.as_ref().unwrap();
+                let conv = vecf(&p("ssm_conv1d.weight"))?;
+                if conv.len() != sc.channels() * sc.conv_k {
+                    return Err(format!("ssm_conv1d de tamano inesperado en la capa {l}"));
+                }
+                let wout = t(&p("ssm_out.weight"))?;
+                layers.push(Layer {
+                    attn_norm: vecf(&p("attn_norm.weight"))?,
+                    wq: wqkv,
+                    wk: wqkv,
+                    wv: wqkv,
+                    wo: wout,
+                    bq: None,
+                    bk: None,
+                    bv: None,
+                    q_norm: None,
+                    k_norm: None,
+                    post_attn_norm: None,
+                    // en Qwen3.5 "post_attention_norm" es la norma previa al FFN
+                    ffn_norm: vecf(&p("post_attention_norm.weight"))?,
+                    w_gate: t(&p("ffn_gate.weight"))?,
+                    w_up: t(&p("ffn_up.weight"))?,
+                    w_down: t(&p("ffn_down.weight"))?,
+                    post_ffn_norm: None,
+                    ssm: Some(SsmLayer {
+                        wqkv,
+                        wz: t(&p("attn_gate.weight"))?,
+                        w_alpha: t(&p("ssm_alpha.weight"))?,
+                        w_beta: t(&p("ssm_beta.weight"))?,
+                        conv,
+                        dt_bias: vecf(&p("ssm_dt.bias"))?,
+                        a: vecf(&p("ssm_a"))?,
+                        norm: vecf(&p("ssm_norm.weight"))?,
+                        wout,
+                    }),
+                });
+                continue;
+            }
             if gguf.tensors.contains_key(&p("attn_qkv.weight")) {
                 return Err("modelos con QKV fusionado aun no soportados".into());
             }
+            let (ffn_norm, post_attn_norm) = if qwen35 {
+                (vecf(&p("post_attention_norm.weight"))?, None)
+            } else {
+                (vecf(&p("ffn_norm.weight"))?, opt(&p("post_attention_norm.weight")))
+            };
             layers.push(Layer {
                 attn_norm: vecf(&p("attn_norm.weight"))?,
                 wq: t(&p("attn_q.weight"))?,
@@ -221,16 +323,26 @@ impl Model {
                 bv: opt(&p("attn_v.bias")),
                 q_norm: opt(&p("attn_q_norm.weight")),
                 k_norm: opt(&p("attn_k_norm.weight")),
-                post_attn_norm: opt(&p("post_attention_norm.weight")),
-                ffn_norm: vecf(&p("ffn_norm.weight"))?,
+                post_attn_norm,
+                ffn_norm,
                 w_gate: t(&p("ffn_gate.weight"))?,
                 w_up: t(&p("ffn_up.weight"))?,
                 w_down: t(&p("ffn_down.weight"))?,
                 post_ffn_norm: opt(&p("post_ffw_norm.weight")),
+                ssm: None,
             });
         }
-        let q_dim = layers[0].wq.rows;
+        let first_attn = layers.iter().position(|l| l.ssm.is_none()).ok_or("el modelo no tiene capas de atencion")?;
+        let q_dim = layers[first_attn].wq.rows / if qwen35 { 2 } else { 1 };
         let head_dim = if q_dim % n_head == 0 { q_dim / n_head } else { head_dim };
+        let mut kv_slot = Vec::with_capacity(n_layer);
+        let mut n_kv_layers = 0;
+        for l in &layers {
+            kv_slot.push(n_kv_layers);
+            if l.ssm.is_none() {
+                n_kv_layers += 1;
+            }
+        }
         let cfg = Config {
             arch: arch.clone(),
             n_layer,
@@ -254,6 +366,10 @@ impl Model {
             attn_softcap,
             final_softcap,
             attn_scale: 1.0 / (head_dim as f32).sqrt(),
+            q_gate: qwen35,
+            ssm: ssm_cfg,
+            kv_slot,
+            n_kv_layers,
         };
         Ok(Model { cfg, gguf, tok_embd, output, output_norm, rope_freqs, layers })
     }
@@ -491,15 +607,32 @@ pub struct State {
     pub logits: Vec<f32>,
     inv_freq: Vec<f32>,
     inv_freq_swa: Vec<f32>,
+    /// Q con compuerta intercalada (Qwen3.5) y la compuerta separada
+    qg: Vec<f32>,
+    gate: Vec<f32>,
+    /// capas recurrentes: proyecciones, estado del conv y matriz de estado por capa
+    ssm_qkv: Vec<f32>,
+    ssm_z: Vec<f32>,
+    ssm_a: Vec<f32>,
+    ssm_b: Vec<f32>,
+    ssm_o: Vec<f32>,
+    conv_state: Vec<Vec<f32>>,
+    ssm_state: Vec<Vec<f32>>,
 }
 
 impl State {
     pub fn new(m: &Model, ctx: usize, threads: usize) -> State {
         let c = &m.cfg;
-        let kv_len = c.n_layer * c.n_kv * ctx * c.head_dim;
+        let kv_len = c.n_kv_layers * c.n_kv * ctx * c.head_dim;
         let qd = c.n_head * c.head_dim;
         let kvd = c.n_kv * c.head_dim;
-        let maxn = c.dim.max(c.ffn).max(qd);
+        let ssm_in = c.ssm.as_ref().map(|s| s.d_inner()).unwrap_or(0);
+        let maxn = c.dim.max(c.ffn).max(qd).max(ssm_in);
+        let (sc_ch, sc_in, sc_nv, conv_len, st_len) = match &c.ssm {
+            Some(s) => (s.channels(), s.d_inner(), s.nv, s.channels() * (s.conv_k - 1), s.nv * s.dk * s.dv),
+            None => (0, 0, 0, 0, 0),
+        };
+        let rec = |len: usize| -> Vec<Vec<f32>> { m.layers.iter().map(|l| if l.ssm.is_some() { vec![0f32; len] } else { Vec::new() }).collect() };
         let mk_freq = |base: f32, ff: Option<&Vec<f32>>| -> Vec<f32> {
             (0..c.n_rot / 2)
                 .map(|i| {
@@ -528,7 +661,30 @@ impl State {
             logits: vec![0.0; c.vocab * LOGIT_ROWS],
             inv_freq: mk_freq(c.rope_base, m.rope_freqs.as_ref()),
             inv_freq_swa: mk_freq(c.rope_base_swa, None),
+            qg: if c.q_gate { vec![0.0; MAX_BATCH * 2 * qd] } else { Vec::new() },
+            gate: if c.q_gate { vec![0.0; MAX_BATCH * qd] } else { Vec::new() },
+            ssm_qkv: vec![0.0; MAX_BATCH * sc_ch],
+            ssm_z: vec![0.0; MAX_BATCH * sc_in],
+            ssm_a: vec![0.0; MAX_BATCH * sc_nv],
+            ssm_b: vec![0.0; MAX_BATCH * sc_nv],
+            ssm_o: vec![0.0; MAX_BATCH * sc_in],
+            conv_state: rec(conv_len),
+            ssm_state: rec(st_len),
         }
+    }
+
+    /// Copia del estado recurrente (para volver a un punto anterior de la secuencia).
+    pub fn snapshot_recurrent(&self) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        (self.conv_state.clone(), self.ssm_state.clone())
+    }
+    pub fn restore_recurrent(&mut self, s: &(Vec<Vec<f32>>, Vec<Vec<f32>>)) {
+        self.conv_state.clone_from(&s.0);
+        self.ssm_state.clone_from(&s.1);
+    }
+
+    /// Pone a cero el estado de las capas recurrentes (nueva secuencia).
+    pub fn reset_recurrent(&mut self) {
+        self.conv_state.iter_mut().chain(self.ssm_state.iter_mut()).for_each(|v| v.iter_mut().for_each(|x| *x = 0.0));
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -589,6 +745,9 @@ impl Model {
         let kvd = c.n_kv * hd;
         let ffn = c.ffn;
         assert!(pos0 + b <= st.ctx, "contexto lleno");
+        if pos0 == 0 && c.ssm.is_some() {
+            st.reset_recurrent();
+        }
 
         // Embeddings
         for (t, &tok) in tokens.iter().enumerate() {
@@ -647,12 +806,17 @@ impl Model {
                 par(b, &|t| unsafe { rmsnorm(pxb.slice(t * dim, dim), px.slice(t * dim, dim), &ly.attn_norm, c.eps) });
             }
             pt = prof::add(6, pt);
+            if let Some(sl) = &ly.ssm {
+                self.ssm_layer(pool, st, l, sl, b);
+                pt = prof::add(2, pt);
+            } else {
             st.acts.quantize(pool, &[&ly.wq, &ly.wk, &ly.wv], &st.xb, b, dim);
             pt = prof::add(0, pt);
+            let q_dst = if c.q_gate { SyncPtr(st.qg.as_mut_ptr()) } else { SyncPtr(st.q.as_mut_ptr()) };
             matmul_multi(
                 pool,
                 &[
-                    (&ly.wq, SyncPtr(st.q.as_mut_ptr())),
+                    (&ly.wq, q_dst),
                     (&ly.wk, SyncPtr(st.k.as_mut_ptr())),
                     (&ly.wv, SyncPtr(st.v.as_mut_ptr())),
                 ],
@@ -662,8 +826,19 @@ impl Model {
             );
             pt = prof::add(1, pt);
             let cs_sel = if swa { &cs_all_swa } else { &cs_all };
+            let kl = c.kv_slot[l];
+            let pqg = SyncPtr(st.qg.as_mut_ptr());
+            let pgate = SyncPtr(st.gate.as_mut_ptr());
             par(b, &|t| {
                 let (q, k, v) = unsafe { (pq.slice(t * qd, qd), pk.slice(t * kvd, kvd), pv.slice(t * kvd, kvd)) };
+                if c.q_gate {
+                    // [q_h | gate_h] intercalados por cabeza
+                    let (qg, gt) = unsafe { (pqg.slice(t * 2 * qd, 2 * qd), pgate.slice(t * qd, qd)) };
+                    for h in 0..c.n_head {
+                        q[h * hd..(h + 1) * hd].copy_from_slice(&qg[2 * h * hd..(2 * h + 1) * hd]);
+                        gt[h * hd..(h + 1) * hd].copy_from_slice(&qg[(2 * h + 1) * hd..(2 * h + 2) * hd]);
+                    }
+                }
                 if let Some(bq) = &ly.bq {
                     q.iter_mut().zip(bq).for_each(|(a, b)| *a += b);
                 }
@@ -689,7 +864,7 @@ impl Model {
                 // escribir en la cache KV (f16)
                 let pos = pos0 + t;
                 for h in 0..c.n_kv {
-                    let off = ((l * c.n_kv + h) * ctx + pos) * hd;
+                    let off = ((kl * c.n_kv + h) * ctx + pos) * hd;
                     unsafe {
                         quant::store_f16(pkc.slice(off, hd), &k[h * hd..(h + 1) * hd]);
                         quant::store_f16(pvc.slice(off, hd), &v[h * hd..(h + 1) * hd]);
@@ -727,7 +902,7 @@ impl Model {
                         let start_of = |pos: usize| if swa && c.swa_window > 0 && pos + 1 > c.swa_window { pos + 1 - c.swa_window } else { 0 };
                         let p_lo = start_of(pos0 + t_lo);
                         let p_hi = pos0 + t_hi - 1;
-                        let base = (l * c.n_kv + kvh) * ctx;
+                        let base = (kl * c.n_kv + kvh) * ctx;
                         let sc = unsafe { att.slice(tid * att_stride, nq * ctx) };
                         let qv = |qi: usize| {
                             let t = t_lo + qi / group;
@@ -799,10 +974,18 @@ impl Model {
             }
 
             pt = prof::add(2, pt);
+            if c.q_gate {
+                let (pxb2, pgate) = (SyncPtr(st.xb2.as_mut_ptr()), SyncPtr(st.gate.as_mut_ptr()));
+                par(b, &|t| {
+                    let (o, g) = unsafe { (pxb2.slice(t * qd, qd), pgate.slice(t * qd, qd)) };
+                    o.iter_mut().zip(g.iter()).for_each(|(a, g)| *a *= 1.0 / (1.0 + (-*g).exp()));
+                });
+            }
             st.acts.quantize(pool, &[&ly.wo], &st.xb2, b, qd);
             pt = prof::add(0, pt);
             matmul_multi(pool, &[(&ly.wo, SyncPtr(st.xb.as_mut_ptr()))], &st.acts, &st.xb2, b);
             pt = prof::add(3, pt);
+            }
             // residual + norma del FFN, fusionados
             par(b, &|t| {
                 let (o, x) = unsafe { (pxb.slice(t * dim, dim), px.slice(t * dim, dim)) };
@@ -868,6 +1051,117 @@ impl Model {
             }
         }
         prof::add(7, pt);
+    }
+}
+
+impl Model {
+    /// Capa Gated DeltaNet (Qwen3.5): entrada normalizada en `st.xb` (b x dim), salida en `st.xb`.
+    /// Referencia: llama.cpp qwen35 + ggml gated_delta_net.
+    fn ssm_layer(&self, pool: &Pool, st: &mut State, l: usize, sl: &SsmLayer, b: usize) {
+        let c = &self.cfg;
+        let sc = c.ssm.as_ref().unwrap();
+        let (dim, ch, din, nv, nk, dk, dv, kc) = (c.dim, sc.channels(), sc.d_inner(), sc.nv, sc.nk, sc.dk, sc.dv, sc.conv_k);
+        st.acts.quantize(pool, &[&sl.wqkv, &sl.wz, &sl.w_alpha, &sl.w_beta], &st.xb, b, dim);
+        matmul_multi(
+            pool,
+            &[
+                (&sl.wqkv, SyncPtr(st.ssm_qkv.as_mut_ptr())),
+                (&sl.wz, SyncPtr(st.ssm_z.as_mut_ptr())),
+                (&sl.w_alpha, SyncPtr(st.ssm_a.as_mut_ptr())),
+                (&sl.w_beta, SyncPtr(st.ssm_b.as_mut_ptr())),
+            ],
+            &st.acts,
+            &st.xb,
+            b,
+        );
+        // conv1d causal (ventana de kc) + SiLU, por canal; el estado guarda las kc-1 entradas previas
+        {
+            let pq = SyncPtr(st.ssm_qkv.as_mut_ptr());
+            let pcs = SyncPtr(st.conv_state[l].as_mut_ptr());
+            let conv = &sl.conv;
+            let job = |c0: usize, c1: usize| {
+                let mut win = vec![0f32; kc - 1 + b];
+                for chn in c0..c1 {
+                    let cs = unsafe { pcs.slice(chn * (kc - 1), kc - 1) };
+                    win[..kc - 1].copy_from_slice(cs);
+                    for t in 0..b {
+                        win[kc - 1 + t] = unsafe { pq.slice(t * ch + chn, 1)[0] };
+                    }
+                    let w = &conv[chn * kc..(chn + 1) * kc];
+                    for t in 0..b {
+                        let mut acc = 0f32;
+                        for i in 0..kc {
+                            acc += win[t + i] * w[i];
+                        }
+                        unsafe { pq.slice(t * ch + chn, 1)[0] = silu(acc) };
+                    }
+                    cs.copy_from_slice(&win[b..b + kc - 1]);
+                }
+            };
+            if b * ch < 32768 {
+                job(0, ch);
+            } else {
+                pool.run(|tid, nth| {
+                    let per = ch.div_ceil(nth);
+                    job((tid * per).min(ch), ((tid + 1) * per).min(ch));
+                });
+            }
+        }
+        // recurrencia por cabeza de V (independientes): las cabezas se reparten entre hilos
+        {
+            let pq = SyncPtr(st.ssm_qkv.as_mut_ptr());
+            let pz = SyncPtr(st.ssm_z.as_mut_ptr());
+            let po = SyncPtr(st.ssm_o.as_mut_ptr());
+            let pst = SyncPtr(st.ssm_state[l].as_mut_ptr());
+            let (alpha, beta) = (&st.ssm_a, &st.ssm_b);
+            let eps = c.eps;
+            let scale = 1.0 / (dk as f32).sqrt();
+            pool.run(|tid, nth| {
+                let mut qn = vec![0f32; dk];
+                let mut kn = vec![0f32; dk];
+                let mut delta = vec![0f32; dv];
+                let mut h = tid;
+                while h < nv {
+                    let kh = h % nk;
+                    // M[j][i] = S[i][j]: fila j (dv filas de dk)
+                    let m = unsafe { pst.slice(h * dk * dv, dk * dv) };
+                    for t in 0..b {
+                        let row = unsafe { pq.slice(t * ch, ch) };
+                        let l2 = |src: &[f32], dst: &mut [f32]| {
+                            let ss: f32 = src.iter().map(|v| v * v).sum();
+                            let k = 1.0 / (ss + eps).sqrt();
+                            dst.iter_mut().zip(src).for_each(|(d, s)| *d = s * k);
+                        };
+                        l2(&row[kh * dk..(kh + 1) * dk], &mut qn);
+                        l2(&row[nk * dk + kh * dk..nk * dk + (kh + 1) * dk], &mut kn);
+                        let v = &row[2 * nk * dk + h * dv..2 * nk * dk + (h + 1) * dv];
+                        let a = alpha[t * nv + h] + sl.dt_bias[h];
+                        let sp = if a > 20.0 { a } else { a.exp().ln_1p() };
+                        let decay = (sp * sl.a[h]).exp();
+                        let bt = 1.0 / (1.0 + (-beta[t * nv + h]).exp());
+                        // S <- decay*S; delta = (v - S^T k) * beta; S += k delta^T; o = S^T q
+                        // (decay fusionado: S^T k = decay * (S_prev^T k))
+                        let o = unsafe { po.slice(t * din + h * dv, dv) };
+                        for j in 0..dv {
+                            let r = &mut m[j * dk..(j + 1) * dk];
+                            let d = (v[j] - decay * quant::dot_f32(r, &kn)) * bt;
+                            delta[j] = d;
+                            for i in 0..dk {
+                                r[i] = r[i] * decay + d * kn[i];
+                            }
+                            o[j] = quant::dot_f32(r, &qn) * scale;
+                        }
+                        // norma RMS con peso + compuerta SiLU(z)
+                        let z = unsafe { pz.slice(t * din + h * dv, dv) };
+                        rmsnorm_inplace(o, &sl.norm, eps);
+                        o.iter_mut().zip(z.iter()).for_each(|(a, zz)| *a *= silu(*zz));
+                    }
+                    h += nth;
+                }
+            });
+        }
+        st.acts.quantize(pool, &[&sl.wout], &st.ssm_o, b, din);
+        matmul_multi(pool, &[(&sl.wout, SyncPtr(st.xb.as_mut_ptr()))], &st.acts, &st.ssm_o, b);
     }
 }
 
@@ -980,6 +1274,15 @@ impl State {
             logits: vec![0.0; c.vocab * LOGIT_ROWS],
             inv_freq: vec![],
             inv_freq_swa: vec![],
+            qg: vec![],
+            gate: vec![],
+            ssm_qkv: vec![],
+            ssm_z: vec![],
+            ssm_a: vec![],
+            ssm_b: vec![],
+            ssm_o: vec![],
+            conv_state: vec![],
+            ssm_state: vec![],
         }
     }
 }

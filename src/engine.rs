@@ -38,6 +38,10 @@ pub struct Engine {
     pub gpu: Option<crate::gpu::Gpu>,
     /// Progreso en vivo de la generacion (para barras de estado en otros hilos).
     pub live: std::sync::Arc<Live>,
+    /// Modelos recurrentes: estado guardado en la posicion `.0` (unos tokens antes del
+    /// final del ultimo prompt), para reutilizar la conversacion aunque la plantilla
+    /// reescriba el final del turno anterior.
+    snap: Option<(usize, (Vec<Vec<f32>>, Vec<Vec<f32>>))>,
 }
 
 /// Contadores atomicos del progreso de `generate`, legibles desde otro hilo.
@@ -131,7 +135,11 @@ impl Engine {
         let pin = if threads <= order.len() { Some(order[..threads].to_vec()) } else { None };
         let pool = Pool::new(threads, pin);
         let mut gpu = None;
-        if o.gpu {
+        let recurrent = model.cfg.ssm.is_some();
+        if o.gpu && recurrent && o.verbose {
+            eprintln!("[cerberus] {}: capas recurrentes (Gated DeltaNet) aun sin backend de GPU; se usa la CPU", model.cfg.arch);
+        }
+        if o.gpu && !recurrent {
             // por defecto ~10% de la FFN queda en la CPU: su ancho de banda de RAM se suma al de la GPU al generar
             let go = crate::gpu::GpuOpts { frac: o.gpu_frac.or(Some(0.9)), reserve_mb: 160, verbose: o.verbose };
             match crate::gpu::Gpu::new(&model, ctx, &go) {
@@ -145,8 +153,8 @@ impl Engine {
         }
         let st = if gpu.is_some() { State::new_light(&model, ctx) } else { State::new(&model, ctx, threads) };
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let e = Engine { model, tok, pool, st, template, name: name.to_string(), load_ms, spec_draft: o.spec_draft, cache: Vec::new(),
-            live: Default::default(), gpu };
+        let e = Engine { model, tok, pool, st, template, name: name.to_string(), load_ms, spec_draft: if recurrent { 0 } else { o.spec_draft }, cache: Vec::new(),
+            live: Default::default(), snap: None, gpu };
         if o.verbose {
             e.print_info();
         }
@@ -191,7 +199,7 @@ impl Engine {
                 if mode == 2 {
                     self.model.forward_all_logits(&self.pool, &mut self.st, tokens, pos)
                 } else {
-                    self.model.forward(&self.pool, &mut self.st, tokens, pos, true)
+                    self.model.forward(&self.pool, &mut self.st, tokens, pos, mode != 0)
                 }
             }
         }
@@ -211,6 +219,7 @@ impl Engine {
 
     pub fn reset(&mut self) {
         self.cache.clear();
+        self.snap = None;
     }
 
     #[allow(dead_code)]
@@ -303,6 +312,19 @@ impl Engine {
         if lcp == req.prompt.len() {
             lcp -= 1; // necesitamos logits del ultimo token
         }
+        // El estado recurrente (Gated DeltaNet) no se puede rebobinar: solo se reutiliza
+        // si el prompt continua exactamente lo ya procesado; si no, se recalcula desde 0.
+        let recurrent = self.model.cfg.ssm.is_some();
+        if recurrent && lcp != self.cache.len() {
+            lcp = match &self.snap {
+                Some((sp, s)) if *sp <= lcp && *sp > 0 => {
+                    let sp = *sp;
+                    self.st.restore_recurrent(s);
+                    sp
+                }
+                _ => 0,
+            };
+        }
         stats.prompt_tokens = req.prompt.len();
         stats.cached_tokens = lcp;
         {
@@ -318,8 +340,19 @@ impl Engine {
         let gen_budget = if req.max_tokens == 0 { 512 } else { req.max_tokens };
         stats.prepare_ms = self.prepare(req.prompt.len() + gen_budget);
         let t0 = Instant::now();
-        let pr = req.prompt[lcp..].to_vec();
-        self.fwd(&pr, lcp, 1);
+        const SNAP_BACK: usize = 12;
+        let n = req.prompt.len();
+        if recurrent && n > lcp + SNAP_BACK {
+            let cut = n - SNAP_BACK;
+            let a = req.prompt[lcp..cut].to_vec();
+            self.fwd(&a, lcp, 0);
+            self.snap = Some((cut, self.st.snapshot_recurrent()));
+            let b = req.prompt[cut..].to_vec();
+            self.fwd(&b, cut, 1);
+        } else {
+            let pr = req.prompt[lcp..].to_vec();
+            self.fwd(&pr, lcp, 1);
+        }
         self.cache = req.prompt.clone();
         stats.prompt_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.live.prompt_us.store((stats.prompt_ms * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);

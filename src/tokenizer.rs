@@ -120,7 +120,7 @@ impl Tokenizer {
             .map(|v| v.as_i64().unwrap_or(1) != 0)
             .unwrap_or(kind == Kind::Spm);
         let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("default");
-        let digits_max = if pre == "qwen2" || pre == "deepseek-llm" { 1 } else { 3 };
+        let digits_max = if pre == "qwen2" || pre == "qwen35" || pre == "deepseek-llm" { 1 } else { 3 };
 
         let mut eog: Vec<u32> = Vec::new();
         if let Some(e) = eos {

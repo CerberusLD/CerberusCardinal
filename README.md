@@ -104,7 +104,9 @@ se aplican automáticamente.
 ## Arquitecturas y formatos
 
 - **Arquitecturas:** Llama / Mistral, Qwen2, Qwen3, Gemma 2, Gemma 3 (ventana
-  deslizante, post-normas, GELU), Granite, InternLM2, K2-Horizon (ifm).
+  deslizante, post-normas, GELU), Granite, InternLM2, K2-Horizon (ifm), **Qwen3.5** (`qwen35`: híbrido de capas
+  recurrentes Gated DeltaNet + atención con compuerta; por ahora solo en CPU, con
+  instantáneas del estado recurrente para reutilizar la conversación entre turnos).
 - **Cuantizaciones:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K.
 - **Tokenizadores:** BPE de bytes (GPT-2 / Qwen / Llama 3) y SentencePiece (Llama 2, Gemma),
   leídos del propio GGUF. Verificado token a token contra una implementación de referencia.
