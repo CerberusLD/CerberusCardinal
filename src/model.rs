@@ -433,7 +433,7 @@ pub mod prof {
 
 // ------------------------------------------------------------- estado ----
 
-pub const MAX_BATCH: usize = 64;
+pub const MAX_BATCH: usize = 256;
 const ROWS_PER_CHUNK: usize = 16;
 const ATT_TB: usize = 4;
 /// Filas de logits reservadas (verificacion especulativa: 1 + borrador).
@@ -618,6 +618,8 @@ pub struct State {
     ssm_o: Vec<f32>,
     conv_state: Vec<Vec<f32>>,
     ssm_state: Vec<Vec<f32>>,
+    /// Qwen3.5: FFN y logits en la GPU (la atencion y Gated DeltaNet siguen en la CPU).
+    pub qgpu: Option<crate::gpu::QwenGpu>,
 }
 
 impl State {
@@ -670,6 +672,7 @@ impl State {
             ssm_o: vec![0.0; MAX_BATCH * sc_in],
             conv_state: rec(conv_len),
             ssm_state: rec(st_len),
+            qgpu: None,
         }
     }
 
@@ -998,27 +1001,37 @@ impl Model {
 
             // ---- FFN ----
             pt = prof::add(6, pt);
-            st.acts.quantize(pool, &[&ly.w_gate, &ly.w_up], &st.xb, b, dim);
-            pt = prof::add(0, pt);
-            matmul_multi(
-                pool,
-                &[(&ly.w_gate, SyncPtr(st.hb.as_mut_ptr())), (&ly.w_up, SyncPtr(st.hb2.as_mut_ptr()))],
-                &st.acts,
-                &st.xb,
-                b,
-            );
-            pt = prof::add(4, pt);
-            par(b, &|t| {
-                let (g, u) = unsafe { (phb.slice(t * ffn, ffn), phb2.slice(t * ffn, ffn)) };
-                match c.act {
-                    Act::Silu => g.iter_mut().zip(u.iter()).for_each(|(a, b)| *a = silu(*a) * b),
-                    Act::GeluTanh => g.iter_mut().zip(u.iter()).for_each(|(a, b)| *a = gelu_tanh(*a) * b),
+            let xn_ptr = st.xb.as_ptr();
+            let ffn_out = st.xb.as_mut_ptr();
+            if let Some(qg) = st.qgpu.as_mut() {
+                // GPU y CPU calculan sus filas de la misma FFN a la vez.
+                if let Err(e) = qg.ffn(self, pool, l, xn_ptr, ffn_out, b) {
+                    eprintln!("[cerberus] error de GPU: {e}");
+                    std::process::exit(1);
                 }
-            });
-            pt = prof::add(6, pt);
-            st.acts.quantize(pool, &[&ly.w_down], &st.hb, b, ffn);
-            pt = prof::add(0, pt);
-            matmul_multi(pool, &[(&ly.w_down, SyncPtr(st.xb.as_mut_ptr()))], &st.acts, &st.hb, b);
+            } else {
+                st.acts.quantize(pool, &[&ly.w_gate, &ly.w_up], &st.xb, b, dim);
+                pt = prof::add(0, pt);
+                matmul_multi(
+                    pool,
+                    &[(&ly.w_gate, SyncPtr(st.hb.as_mut_ptr())), (&ly.w_up, SyncPtr(st.hb2.as_mut_ptr()))],
+                    &st.acts,
+                    &st.xb,
+                    b,
+                );
+                pt = prof::add(4, pt);
+                par(b, &|t| {
+                    let (g, u) = unsafe { (phb.slice(t * ffn, ffn), phb2.slice(t * ffn, ffn)) };
+                    match c.act {
+                        Act::Silu => g.iter_mut().zip(u.iter()).for_each(|(a, b)| *a = silu(*a) * b),
+                        Act::GeluTanh => g.iter_mut().zip(u.iter()).for_each(|(a, b)| *a = gelu_tanh(*a) * b),
+                    }
+                });
+                pt = prof::add(6, pt);
+                st.acts.quantize(pool, &[&ly.w_down], &st.hb, b, ffn);
+                pt = prof::add(0, pt);
+                matmul_multi(pool, &[(&ly.w_down, SyncPtr(st.xb.as_mut_ptr()))], &st.acts, &st.hb, b);
+            }
             pt = prof::add(5, pt);
             // residual + norma de atencion de la siguiente capa, fusionados
             let next_norm = self.layers.get(l + 1).map(|n| &n.attn_norm);
@@ -1043,7 +1056,14 @@ impl Model {
                 rmsnorm(&mut xn[r * dim..(r + 1) * dim], &st.x[t * dim..(t + 1) * dim], &self.output_norm, c.eps);
             }
             st.acts.quantize(pool, &[&self.output], &xn, nrow, dim);
-            matmul_multi(pool, &[(&self.output, SyncPtr(st.logits.as_mut_ptr()))], &st.acts, &xn, nrow);
+            if let Some(qg) = st.qgpu.as_mut() {
+                if let Err(e) = qg.logits(self, pool, &xn, nrow, &mut st.logits) {
+                    eprintln!("[cerberus] error de GPU: {e}");
+                    std::process::exit(1);
+                }
+            } else {
+                matmul_multi(pool, &[(&self.output, SyncPtr(st.logits.as_mut_ptr()))], &st.acts, &xn, nrow);
+            }
             if c.final_softcap > 0.0 {
                 for v in st.logits[..nrow * c.vocab].iter_mut() {
                     *v = c.final_softcap * (*v / c.final_softcap).tanh();
@@ -1061,19 +1081,34 @@ impl Model {
         let c = &self.cfg;
         let sc = c.ssm.as_ref().unwrap();
         let (dim, ch, din, nv, nk, dk, dv, kc) = (c.dim, sc.channels(), sc.d_inner(), sc.nv, sc.nk, sc.dk, sc.dv, sc.conv_k);
-        st.acts.quantize(pool, &[&sl.wqkv, &sl.wz, &sl.w_alpha, &sl.w_beta], &st.xb, b, dim);
-        matmul_multi(
-            pool,
-            &[
-                (&sl.wqkv, SyncPtr(st.ssm_qkv.as_mut_ptr())),
-                (&sl.wz, SyncPtr(st.ssm_z.as_mut_ptr())),
-                (&sl.w_alpha, SyncPtr(st.ssm_a.as_mut_ptr())),
-                (&sl.w_beta, SyncPtr(st.ssm_b.as_mut_ptr())),
-            ],
-            &st.acts,
-            &st.xb,
-            b,
-        );
+        let gpu_ssm = st.qgpu.as_ref().map(|q| q.has_ssm(l)).unwrap_or(false);
+        if gpu_ssm {
+            let (pq, pz, pa, pb) = (
+                st.ssm_qkv.as_mut_ptr(),
+                st.ssm_z.as_mut_ptr(),
+                st.ssm_a.as_mut_ptr(),
+                st.ssm_b.as_mut_ptr(),
+            );
+            let xn = st.xb.as_ptr();
+            if let Err(e) = st.qgpu.as_mut().unwrap().ssm_proj(l, xn, b, pq, pz, pa, pb) {
+                eprintln!("[cerberus] error de GPU: {e}");
+                std::process::exit(1);
+            }
+        } else {
+            st.acts.quantize(pool, &[&sl.wqkv, &sl.wz, &sl.w_alpha, &sl.w_beta], &st.xb, b, dim);
+            matmul_multi(
+                pool,
+                &[
+                    (&sl.wqkv, SyncPtr(st.ssm_qkv.as_mut_ptr())),
+                    (&sl.wz, SyncPtr(st.ssm_z.as_mut_ptr())),
+                    (&sl.w_alpha, SyncPtr(st.ssm_a.as_mut_ptr())),
+                    (&sl.w_beta, SyncPtr(st.ssm_b.as_mut_ptr())),
+                ],
+                &st.acts,
+                &st.xb,
+                b,
+            );
+        }
         // conv1d causal (ventana de kc) + SiLU, por canal; el estado guarda las kc-1 entradas previas
         {
             let pq = SyncPtr(st.ssm_qkv.as_mut_ptr());
@@ -1160,8 +1195,16 @@ impl Model {
                 }
             });
         }
-        st.acts.quantize(pool, &[&sl.wout], &st.ssm_o, b, din);
-        matmul_multi(pool, &[(&sl.wout, SyncPtr(st.xb.as_mut_ptr()))], &st.acts, &st.ssm_o, b);
+        if gpu_ssm {
+            let (xo, out) = (st.ssm_o.as_ptr(), st.xb.as_mut_ptr());
+            if let Err(e) = st.qgpu.as_mut().unwrap().ssm_out(l, xo, b, out) {
+                eprintln!("[cerberus] error de GPU: {e}");
+                std::process::exit(1);
+            }
+        } else {
+            st.acts.quantize(pool, &[&sl.wout], &st.ssm_o, b, din);
+            matmul_multi(pool, &[(&sl.wout, SyncPtr(st.xb.as_mut_ptr()))], &st.acts, &st.ssm_o, b);
+        }
     }
 }
 
@@ -1283,6 +1326,7 @@ impl State {
             ssm_o: vec![],
             conv_state: vec![],
             ssm_state: vec![],
+            qgpu: None,
         }
     }
 }

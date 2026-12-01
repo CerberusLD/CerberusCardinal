@@ -42,6 +42,10 @@ pub struct Engine {
     /// final del ultimo prompt), para reutilizar la conversacion aunque la plantilla
     /// reescriba el final del turno anterior.
     snap: Option<(usize, (Vec<Vec<f32>>, Vec<Vec<f32>>))>,
+    /// Qwen3.5: acelerar FFN/logits en la GPU (se crea en la primera peticion).
+    use_qgpu: bool,
+    verbose: bool,
+    gpu_frac: Option<f32>,
 }
 
 /// Contadores atomicos del progreso de `generate`, legibles desde otro hilo.
@@ -136,8 +140,9 @@ impl Engine {
         let pool = Pool::new(threads, pin);
         let mut gpu = None;
         let recurrent = model.cfg.ssm.is_some();
-        if o.gpu && recurrent && o.verbose {
-            eprintln!("[cerberus] {}: capas recurrentes (Gated DeltaNet) aun sin backend de GPU; se usa la CPU", model.cfg.arch);
+        let use_qgpu = o.gpu && recurrent;
+        if use_qgpu && o.verbose {
+            eprintln!("[cerberus] {}: FFN y logits en la GPU; atencion y capas Gated DeltaNet en la CPU", model.cfg.arch);
         }
         if o.gpu && !recurrent {
             // por defecto ~10% de la FFN queda en la CPU: su ancho de banda de RAM se suma al de la GPU al generar
@@ -154,7 +159,7 @@ impl Engine {
         let st = if gpu.is_some() { State::new_light(&model, ctx) } else { State::new(&model, ctx, threads) };
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let e = Engine { model, tok, pool, st, template, name: name.to_string(), load_ms, spec_draft: if recurrent { 0 } else { o.spec_draft }, cache: Vec::new(),
-            live: Default::default(), snap: None, gpu };
+            live: Default::default(), snap: None, gpu, use_qgpu, verbose: o.verbose, gpu_frac: o.gpu_frac };
         if o.verbose {
             e.print_info();
         }
@@ -184,6 +189,9 @@ impl Engine {
         if let Some(g) = &self.gpu {
             eprintln!("[cerberus] {}", g.summary());
         }
+        if let Some(q) = &self.st.qgpu {
+            eprintln!("[cerberus] {}", q.summary());
+        }
     }
 
     /// Ejecuta el modelo (GPU+CPU o solo CPU). `mode`: 1 = logits del ultimo token, 2 = de todos.
@@ -208,13 +216,33 @@ impl Engine {
     /// Reserva cache KV (y reparte pesos en VRAM) para `need` tokens. Devuelve ms.
     pub fn prepare(&mut self, need: usize) -> f64 {
         let need = need.min(self.st.ctx);
+        let t0 = Instant::now();
+        if self.use_qgpu && self.st.qgpu.is_none() {
+            let qo = crate::gpu::GpuOpts { frac: self.gpu_frac, reserve_mb: 96, verbose: self.verbose };
+            match crate::gpu::QwenGpu::new(&self.model, &qo) {
+                Ok(q) => {
+                    if self.verbose {
+                        eprintln!("[cerberus] {}", q.summary());
+                    }
+                    self.st.qgpu = Some(q);
+                }
+                Err(e) => {
+                    if self.verbose {
+                        eprintln!("[cerberus] GPU no disponible para Qwen3.5, se usa solo la CPU: {e}");
+                    }
+                    self.use_qgpu = false;
+                }
+            }
+        }
+        let mut ms = t0.elapsed().as_secs_f64() * 1000.0;
         match &mut self.gpu {
-            Some(g) => g.prepare(&self.model, need).unwrap_or_else(|e| {
+            Some(g) => ms += g.prepare(&self.model, need).unwrap_or_else(|e| {
                 eprintln!("[cerberus] error de GPU: {e}");
                 std::process::exit(1);
             }),
-            None => 0.0,
+            None => {}
         }
+        ms
     }
 
     pub fn reset(&mut self) {

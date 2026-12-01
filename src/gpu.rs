@@ -1320,6 +1320,551 @@ impl GpuRunner {
     }
 }
 
+// --------------------------------------------- Qwen3.5: FFN en la GPU ----
+///
+/// Qwen3.5 mezcla capas de atencion con capas recurrentes Gated DeltaNet, y su
+/// atencion proyecta Q y la compuerta a la vez. Eso no encaja en el pipeline por
+/// capas del backend general; aqui se acelera lo que domina el coste (la FFN y la
+/// matriz de salida) y la atencion/SSM siguen en la CPU.
+///
+/// La GPU calcula las filas [0, g) de gate/up y las columnas [0, g) de down de
+/// CADA capa mientras la CPU calcula el resto desde la RAM: mismo esquema
+/// heterogeneo, con el tiempo de la FFN = maximo de ambos dispositivos.
+#[derive(Clone, Copy)]
+struct QGSsm {
+    wqkv: GT,
+    wz: GT,
+    wa: GT,
+    wb: GT,
+    wout: GT,
+    f_qz: Mv,
+    f_ab: Mv,
+    f_out: Mv,
+}
+
+#[derive(Clone, Copy)]
+struct QGLayer {
+    gate: GT,
+    up: GT,
+    down: GT,
+    f_glu: Mv,
+    f_down: Mv,
+    ssm: Option<QGSsm>,
+}
+
+pub struct QwenGpu {
+    cu: Cuda,
+    dim: usize,
+    g: usize,
+    gv: usize,
+    max_b: usize,
+    layers: Vec<QGLayer>,
+    out: GT,
+    f_out: Mv,
+    x: DevPtr,
+    hb: DevPtr,
+    y: DevPtr,
+    logits: DevPtr,
+    /// proyecciones Gated DeltaNet: salidas de qkv/z/alpha/beta en la GPU
+    dq: DevPtr,
+    dz: DevPtr,
+    da: DevPtr,
+    db: DevPtr,
+    /// (canales qkv, dimension interna, cabezas de V) del SSM
+    ssm_cfg: (usize, usize, usize),
+    hx: (*mut f32, DevPtr),
+    hy: (*mut f32, DevPtr),
+    hlog: (*mut f32, DevPtr),
+    cpu: CpuPart,
+    apx: bool,
+    pub summary: String,
+}
+
+unsafe impl Send for QwenGpu {}
+
+/// Especificacion de un kernel matvec/GEMM antes de compilarlo.
+struct MvSpec([String; 4], [usize; 4], [usize; 4], Option<String>, usize, usize, usize);
+
+fn qwen_mv_spec(srcs: &mut HashMap<String, String>, base: String, segs: Vec<Seg>, glu: Option<Glu>) -> MvSpec {
+    let use_gemm = std::env::var("CERBERUS_NO_GEMM").is_err();
+    let gbr = big_rows(&segs);
+    if use_gemm && segs.iter().all(|s| s.rows % 64 == 0 && s.cols % 32 == 0) {
+        let nb = format!("{base}_gemmb");
+        let segs2 = segs.clone();
+        srcs.entry(nb.clone()).or_insert_with(|| big_gemm(&nb, &segs2, glu));
+    }
+    let gemm = use_gemm && segs.iter().all(|s| s.rows % 64 == 0 && s.cols % 32 == 0);
+    let gname = if gemm {
+        let name = format!("{base}_gemm");
+        let segs2 = segs.clone();
+        srcs.entry(name.clone()).or_insert_with(|| ptx::gemm(&name, &segs2, glu));
+        Some(name)
+    } else {
+        None
+    };
+    let names: [String; 4] = std::array::from_fn(|i| {
+        let name = format!("{base}_n{}", NTS[i]);
+        let segs2 = segs.clone();
+        srcs.entry(name.clone()).or_insert_with(|| ptx::matvec(&name, &segs2, glu, NTS[i], rs()[i]));
+        name
+    });
+    let gr = 32 * ptx::gemm_ri(if glu.is_some() { &segs[..1] } else { &segs });
+    let tt = big_tt(&segs, glu.is_some());
+    MvSpec(names, std::array::from_fn(|i| ptx::rows_per_warp(&segs, rs()[i])), std::array::from_fn(|i| ptx::warps_per_block(&segs, NTS[i])), gname, gr, gbr, tt)
+}
+
+fn qwen_mv(s: &MvSpec, fns: &HashMap<String, Function>) -> Mv {
+    Mv {
+        f: std::array::from_fn(|i| fns[&s.0[i]]),
+        r: s.1,
+        w: s.2,
+        gemm: s.3.as_ref().map(|n| fns[n]),
+        gemmb: s.3.as_ref().map(|n| fns[&format!("{n}b")]),
+        gemm_rows: s.4,
+        gemmb_rows: s.5,
+        gemmb_tt: s.6,
+    }
+}
+
+struct QPlan {
+    g: usize,
+    gv: usize,
+    wbytes: usize,
+    ssm: bool,
+}
+
+fn qwen_plan(m: &Model, free: usize, o: &GpuOpts) -> Result<QPlan, String> {
+    let c = &m.cfg;
+    let tb = |w: &W, rows: usize, cols: usize| -> usize {
+        let ty = Ty::from_gtype(w.ty).unwrap();
+        let (a, b) = tensor_bytes(ty, rows, cols);
+        al(a) + al(b)
+    };
+    let ffn_bytes = |g: usize| -> usize {
+        m.layers.iter().map(|ly| tb(&ly.w_gate, g, c.dim) + tb(&ly.w_up, g, c.dim) + tb(&ly.w_down, c.dim, g)).sum()
+    };
+    let apx = apx_on(m);
+    let out_bytes = |gv: usize| {
+        if apx {
+            let (a, b) = tensor_bytes(Ty::Q4_0, gv, c.dim);
+            al(a) + al(b)
+        } else {
+            tb(&m.output, gv, c.dim)
+        }
+    };
+    let ssm_bytes = match &c.ssm {
+        Some(sc) => {
+            let (ch, din, nv) = (sc.channels(), sc.d_inner(), sc.nv);
+            m.layers
+                .iter()
+                .filter(|ly| ly.ssm.is_some())
+                .map(|ly| {
+                    let s = ly.ssm.as_ref().unwrap();
+                    tb(&s.wqkv, ch, c.dim) + tb(&s.wz, din, c.dim) + tb(&s.w_alpha, nv, c.dim) + tb(&s.w_beta, nv, c.dim) + tb(&s.wout, c.dim, din)
+                })
+                .sum()
+        }
+        None => 0,
+    };
+    let max_b = crate::model::MAX_BATCH;
+    // buffers de activaciones y copias fijas del host
+    let fixed = (2 * max_b * c.dim + max_b * c.ffn + SPLIT_MAX * max_b * c.dim + 2 * LOGIT_ROWS * c.vocab) * 4 + 8192;
+    let budget = free as i64 - (o.reserve_mb << 20) as i64 - fixed as i64;
+    let ssm = ssm_bytes > 0 && budget >= (ffn_bytes(256) + out_bytes(256) + ssm_bytes) as i64;
+    let sx = if ssm { ssm_bytes } else { 0 };
+    let full = ffn_bytes(c.ffn) + out_bytes(c.vocab) + sx;
+    let min_need = ffn_bytes(256) + out_bytes(256) + sx;
+    if budget < min_need as i64 {
+        return Err(format!(
+            "VRAM insuficiente para Qwen3.5: libre {} MiB, reserva {} MiB, hace falta ~{} MiB",
+            free >> 20,
+            o.reserve_mb,
+            min_need >> 20
+        ));
+    }
+    let mut phi = (budget as f64 / full as f64).min(1.0);
+    if let Some(f) = o.frac {
+        phi = phi.min(f as f64);
+    }
+    let (mut g, mut gv);
+    loop {
+        g = (((c.ffn as f64 * phi) / 256.0).floor() as usize * 256).clamp(256, c.ffn);
+        gv = if phi >= 1.0 { c.vocab } else { (((c.vocab as f64 * phi) / 256.0).floor() as usize * 256).clamp(256, c.vocab) };
+        if (ffn_bytes(g) + out_bytes(gv) + sx) as i64 <= budget || phi < 0.05 {
+            break;
+        }
+        phi -= 0.01;
+    }
+    let wbytes = ffn_bytes(g) + out_bytes(gv) + sx + 64 * 256;
+    Ok(QPlan { g, gv, wbytes, ssm })
+}
+
+impl QwenGpu {
+    pub fn new(m: &Model, o: &GpuOpts) -> Result<QwenGpu, String> {
+        let c = &m.cfg;
+        let cu = Cuda::load()?;
+        let (free, total) = cu.mem_info();
+        let p = qwen_plan(m, free, o)?;
+        let (g, gv, ssm_on) = (p.g, p.gv, p.ssm);
+        let apx = apx_on(m);
+        let dim = c.dim;
+        let (ssm_ch, ssm_din, ssm_nv) = match &c.ssm {
+            Some(s) => (s.channels(), s.d_inner(), s.nv),
+            None => (0, 0, 0),
+        };
+        let max_b = crate::model::MAX_BATCH;
+        for ly in &m.layers {
+            for w in [&ly.w_gate, &ly.w_up, &ly.w_down] {
+                ty_of(w)?;
+            }
+        }
+        ty_of(&m.output)?;
+        let t0 = Instant::now();
+        let base = cu.alloc(p.wbytes)?;
+        let mut ar = Arena { base, size: p.wbytes, off: 0 };
+        let mut qv: Vec<u8> = Vec::new();
+        let mut sv: Vec<u8> = Vec::new();
+        let mut upload = |cu: &Cuda, ar: &mut Arena, w: &W, rows: usize, cols: usize| -> Result<GT, String> {
+            let ty = Ty::from_gtype(w.ty).unwrap();
+            qv.clear();
+            sv.clear();
+            ptx::repack(ty, &|r| w.row(r), 0, rows, 0, cols / ty.block(), &mut qv, &mut sv);
+            let q = ar.take(qv.len());
+            cu.htod(q, &qv)?;
+            let s = if sv.is_empty() { q } else { ar.take(sv.len()) };
+            if !sv.is_empty() {
+                cu.htod(s, &sv)?;
+            }
+            Ok(GT { q, s, ty, rows, cols })
+        };
+        let mut raw = Vec::with_capacity(m.layers.len());
+        let mut sraw = Vec::with_capacity(m.layers.len());
+        for ly in &m.layers {
+            let gate = upload(&cu, &mut ar, &ly.w_gate, g, dim)?;
+            let up = upload(&cu, &mut ar, &ly.w_up, g, dim)?;
+            let down = upload(&cu, &mut ar, &ly.w_down, dim, g)?;
+            raw.push((gate, up, down));
+            let s = if ssm_on {
+                ly.ssm.as_ref().map(|s| -> Result<_, String> {
+                    Ok((
+                        upload(&cu, &mut ar, &s.wqkv, ssm_ch, dim)?,
+                        upload(&cu, &mut ar, &s.wz, ssm_din, dim)?,
+                        upload(&cu, &mut ar, &s.w_alpha, ssm_nv, dim)?,
+                        upload(&cu, &mut ar, &s.w_beta, ssm_nv, dim)?,
+                        upload(&cu, &mut ar, &s.wout, dim, ssm_din)?,
+                    ))
+                })
+            } else {
+                None
+            };
+            sraw.push(s.transpose()?);
+        }
+        let out = if apx {
+            let buf = requant_q4_0(&m.output, gv);
+            let rb = GType::Q4_0.row_bytes(dim);
+            let w = W { ptr: buf.as_ptr(), ty: GType::Q4_0, cols: dim, rows: gv, row_bytes: rb, stride: rb };
+            upload(&cu, &mut ar, &w, gv, dim)?
+        } else {
+            upload(&cu, &mut ar, &m.output, gv, dim)?
+        };
+        let upload_ms = t0.elapsed().as_millis();
+
+        let mut srcs: HashMap<String, String> = HashMap::new();
+        let act = match c.act {
+            Act::Silu => Glu::Silu,
+            Act::GeluTanh => Glu::Gelu,
+        };
+        let mut specs = Vec::with_capacity(raw.len());
+        for (gate, up, down) in &raw {
+            let sg = |t: &GT| Seg { ty: t.ty, rows: t.rows, cols: t.cols, xstride: dim, ostride: g };
+            let sd = |t: &GT| Seg { ty: t.ty, rows: t.rows, cols: t.cols, xstride: g, ostride: dim };
+            let n1 = format!("qglu_{}_{}", gate.ty as u8, up.ty as u8);
+            let n2 = format!("qdown_{}", down.ty as u8);
+            let a = qwen_mv_spec(&mut srcs, n1, vec![sg(gate), sg(up)], Some(act));
+            let b = qwen_mv_spec(&mut srcs, n2, vec![sd(down)], None);
+            specs.push((a, b));
+        }
+        let mut sspecs = Vec::with_capacity(sraw.len());
+        for s in &sraw {
+            let sp = match s {
+                Some((wqkv, wz, wa, wb, wout)) => {
+                    let sa = |t: &GT, rows: usize| Seg { ty: t.ty, rows: t.rows, cols: t.cols, xstride: dim, ostride: rows };
+                    let n1 = format!("qssmqz_{}_{}", wqkv.ty as u8, wz.ty as u8);
+                    let qz = qwen_mv_spec(&mut srcs, n1, vec![sa(wqkv, ssm_ch), sa(wz, ssm_din)], None);
+                    let n2 = format!("qssmab_{}_{}", wa.ty as u8, wb.ty as u8);
+                    let ab = qwen_mv_spec(&mut srcs, n2, vec![sa(wa, ssm_nv), sa(wb, ssm_nv)], None);
+                    let n3 = format!("qssmout_{}", wout.ty as u8);
+                    let o = qwen_mv_spec(
+                        &mut srcs,
+                        n3,
+                        vec![Seg { ty: wout.ty, rows: wout.rows, cols: wout.cols, xstride: ssm_din, ostride: dim }],
+                        None,
+                    );
+                    Some((qz, ab, o))
+                }
+                None => None,
+            };
+            sspecs.push(sp);
+        }
+        let n_out = {
+            format!("qout_{}", out.ty as u8)
+        };
+        let out_spec = qwen_mv_spec(&mut srcs, n_out, vec![Seg { ty: out.ty, rows: out.rows, cols: out.cols, xstride: dim, ostride: gv }], None);
+
+        let mut names: Vec<&String> = srcs.keys().collect();
+        names.sort();
+        let t1 = Instant::now();
+        let mut fns: HashMap<String, Function> = HashMap::new();
+        for n in &names {
+            let module = cu.load_ptx_cached(&ptx::module(&[srcs[*n].clone()]))?;
+            fns.insert((*n).clone(), cu.function(module, n)?);
+        }
+        let jit_ms = t1.elapsed().as_millis();
+        let mut layers = Vec::with_capacity(raw.len());
+        for (((gate, up, down), (a, b)), (s, ss)) in raw.into_iter().zip(&specs).zip(sraw.into_iter().zip(&sspecs)) {
+            let ssm = match (s, ss) {
+                (Some((wqkv, wz, wa, wb, wout)), Some((qz, ab, o))) => Some(QGSsm {
+                    wqkv,
+                    wz,
+                    wa,
+                    wb,
+                    wout,
+                    f_qz: qwen_mv(qz, &fns),
+                    f_ab: qwen_mv(ab, &fns),
+                    f_out: qwen_mv(o, &fns),
+                }),
+                _ => None,
+            };
+            layers.push(QGLayer { gate, up, down, f_glu: qwen_mv(a, &fns), f_down: qwen_mv(b, &fns), ssm });
+        }
+        let f_out = qwen_mv(&out_spec, &fns);
+
+        let fbuf = |n: usize| -> Result<DevPtr, String> { cu.alloc(n * 4) };
+        let x = fbuf(max_b * dim)?;
+        let hb = fbuf(max_b * g)?;
+        let y = fbuf(SPLIT_MAX * max_b * dim)?;
+        let logits = fbuf(LOGIT_ROWS * gv)?;
+        let dq = fbuf((max_b * ssm_ch).max(1))?;
+        let dz = fbuf((max_b * ssm_din).max(1))?;
+        let da = fbuf((max_b * ssm_nv).max(1))?;
+        let db = fbuf((max_b * ssm_nv).max(1))?;
+        let hx = cu.host_alloc(max_b * dim * 4)?;
+        let hy = cu.host_alloc(max_b * dim * 4)?;
+        let hlog = cu.host_alloc(LOGIT_ROWS * gv * 4)?;
+        let cpu = CpuPart::new(m, max_b, LOGIT_ROWS * (c.vocab - gv));
+        let (free2, _) = cu.mem_info();
+        let vram_mb = (free.saturating_sub(free2)) >> 20;
+        let summary = format!(
+            "GPU {} ({} SM, cc {}.{}) para Qwen3.5 | VRAM usada {} MiB de {} | FFN en GPU {:.0}% / CPU {:.0}% | logits GPU {:.0}% | subida {} ms, JIT {} ms",
+            cu.name,
+            cu.sm_count,
+            cu.cc.0,
+            cu.cc.1,
+            vram_mb,
+            total >> 20,
+            100.0 * g as f64 / c.ffn as f64,
+            100.0 - 100.0 * g as f64 / c.ffn as f64,
+            100.0 * gv as f64 / c.vocab as f64,
+            upload_ms,
+            jit_ms
+        );
+        let summary = format!(
+            "{} | {}",
+            summary,
+            if ssm_on { "proyecciones Gated DeltaNet en GPU; recurrencia y atencion en CPU" } else { "atencion y Gated DeltaNet en CPU" }
+        );
+        Ok(QwenGpu {
+            cu,
+            dim,
+            g,
+            gv,
+            max_b,
+            layers,
+            out,
+            f_out,
+            x,
+            hb,
+            y,
+            logits,
+            dq,
+            dz,
+            da,
+            db,
+            ssm_cfg: (ssm_ch, ssm_din, ssm_nv),
+            hx: (hx.0 as *mut f32, hx.1),
+            hy: (hy.0 as *mut f32, hy.1),
+            hlog: (hlog.0 as *mut f32, hlog.1),
+            cpu,
+            apx,
+            summary,
+        })
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    pub fn has_ssm(&self, l: usize) -> bool {
+        self.layers.get(l).map(|q| q.ssm.is_some()).unwrap_or(false)
+    }
+
+    /// FFN de la capa `l`: filas [0, g) en la GPU y [g, ffn) en la CPU, a la vez.
+    /// `xn` y `out` pueden ser el mismo búfer (se lee antes de escribir la salida).
+    pub fn ffn(&mut self, m: &Model, pool: &Pool, l: usize, xn: *const f32, out: *mut f32, b: usize) -> Result<(), String> {
+        if b > self.max_b {
+            return Err(format!("lote de {b} tokens mayor que el maximo {}", self.max_b));
+        }
+        self.cu.bind_thread();
+        let dim = self.dim;
+        let c = &m.cfg;
+        unsafe { std::ptr::copy_nonoverlapping(xn, self.hx.0, b * dim) };
+        self.cu.htod_async(self.x, self.hx.0 as *const u8, b * dim * 4)?;
+        let ql = &self.layers[l];
+        use Arg::U32 as U;
+        use Arg::U64 as P;
+        let (f, r, w, gm) = ql.f_glu.pick4(b);
+        self.cu.launch(
+            f,
+            (self.g.div_ceil(r) as u32, if gm > 0 { b.div_ceil(gm) as u32 } else { 1 }),
+            w,
+            &[P(ql.gate.q), P(ql.gate.s), P(self.hb), P(ql.up.q), P(ql.up.s), P(self.x), U(b as u32), U(dim as u32), U(0), U(1)],
+        )?;
+        let (f, r, w, gm) = ql.f_down.pick4(b);
+        let s_d = if gm > 0 { ksplit(b.div_ceil(gm) * dim / r, self.g) } else { 1 };
+        let pst = (self.max_b * dim * 4) as u32;
+        self.cu.launch(
+            f,
+            (dim.div_ceil(r) as u32, if gm > 0 { (b.div_ceil(gm) * s_d) as u32 } else { 1 }),
+            w,
+            &[P(ql.down.q), P(ql.down.s), P(self.y), P(self.hb), U(b as u32), U((self.g / s_d) as u32), U(pst), U(s_d as u32)],
+        )?;
+        self.cu.dtoh_async(self.hy.0 as *mut u8, self.y, b * dim * 4)?;
+        // mientras la GPU calcula su parte, la CPU calcula las neuronas restantes
+        if self.g < c.ffn {
+            let x = unsafe { std::slice::from_raw_parts(xn, b * dim) };
+            m.ffn_part(pool, &mut self.cpu, l, x, b, self.g);
+        }
+        self.cu.sync()?;
+        let hy = unsafe { std::slice::from_raw_parts(self.hy.0, b * dim) };
+        let o = unsafe { std::slice::from_raw_parts_mut(out, b * dim) };
+        if self.g < c.ffn {
+            for i in 0..b * dim {
+                o[i] = hy[i] + self.cpu.out[i];
+            }
+        } else {
+            for i in 0..b * dim {
+                o[i] = hy[i];
+            }
+        }
+        Ok(())
+    }
+
+    /// Proyecciones de una capa Gated DeltaNet en la GPU: qkv, z, alpha y beta.
+    /// La conv1d causal y la recurrencia (secuenciales y pequenas) quedan en la CPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ssm_proj(&mut self, l: usize, xn: *const f32, b: usize, qkv: *mut f32, z: *mut f32, alpha: *mut f32, beta: *mut f32) -> Result<(), String> {
+        let s = match &self.layers[l].ssm {
+            Some(s) => *s,
+            None => return Ok(()),
+        };
+        let dim = self.dim;
+        let (ch, din, nv) = (self.ssm_ch(), self.ssm_din(), self.ssm_nv());
+        self.cu.bind_thread();
+        unsafe { std::ptr::copy_nonoverlapping(xn, self.hx.0, b * dim) };
+        self.cu.htod_async(self.x, self.hx.0 as *const u8, b * dim * 4)?;
+        use Arg::U32 as U;
+        use Arg::U64 as P;
+        let (f, r, w, gm) = s.f_qz.pick4(b);
+        self.cu.launch(
+            f,
+            ((ch + din).div_ceil(r) as u32, if gm > 0 { b.div_ceil(gm) as u32 } else { 1 }),
+            w,
+            &[P(s.wqkv.q), P(s.wqkv.s), P(self.dq), P(s.wz.q), P(s.wz.s), P(self.dz), P(self.x), U(b as u32), U(dim as u32), U(0), U(1)],
+        )?;
+        let (f, r, w, _) = s.f_ab.pick4(b);
+        self.cu.launch(
+            f,
+            ((2 * nv).div_ceil(r) as u32, 1),
+            w,
+            &[P(s.wa.q), P(s.wa.s), P(self.da), P(s.wb.q), P(s.wb.s), P(self.db), P(self.x), U(b as u32), U(dim as u32), U(0), U(1)],
+        )?;
+        self.cu.dtoh_async(qkv as *mut u8, self.dq, b * ch * 4)?;
+        self.cu.dtoh_async(z as *mut u8, self.dz, b * din * 4)?;
+        self.cu.dtoh_async(alpha as *mut u8, self.da, b * nv * 4)?;
+        self.cu.dtoh_async(beta as *mut u8, self.db, b * nv * 4)?;
+        self.cu.sync()
+    }
+
+    /// Proyeccion de salida (ssm_out) de una capa recurrente, en la GPU.
+    pub fn ssm_out(&mut self, l: usize, xo: *const f32, b: usize, out: *mut f32) -> Result<(), String> {
+        let s = match &self.layers[l].ssm {
+            Some(s) => *s,
+            None => return Ok(()),
+        };
+        let (dim, din) = (self.dim, self.ssm_din());
+        self.cu.bind_thread();
+        unsafe { std::ptr::copy_nonoverlapping(xo, self.hx.0, b * din) };
+        self.cu.htod_async(self.x, self.hx.0 as *const u8, b * din * 4)?;
+        use Arg::U32 as U;
+        use Arg::U64 as P;
+        let (f, r, w, gm) = s.f_out.pick4(b);
+        self.cu.launch(
+            f,
+            (dim.div_ceil(r) as u32, if gm > 0 { b.div_ceil(gm) as u32 } else { 1 }),
+            w,
+            &[P(s.wout.q), P(s.wout.s), P(self.y), P(self.x), U(b as u32), U(din as u32), U(0), U(1)],
+        )?;
+        self.cu.dtoh_async(out as *mut u8, self.y, b * dim * 4)?;
+        self.cu.sync()
+    }
+
+    fn ssm_ch(&self) -> usize {
+        self.ssm_cfg.0
+    }
+    fn ssm_din(&self) -> usize {
+        self.ssm_cfg.1
+    }
+    fn ssm_nv(&self) -> usize {
+        self.ssm_cfg.2
+    }
+
+
+    pub fn logits(&mut self, m: &Model, pool: &Pool, xn: &[f32], nrow: usize, dst: &mut [f32]) -> Result<(), String> {
+        let dim = self.dim;
+        let v = m.cfg.vocab;
+        if nrow > LOGIT_ROWS {
+            return Err("demasiadas filas de logits".into());
+        }
+        self.cu.bind_thread();
+        unsafe { std::ptr::copy_nonoverlapping(xn.as_ptr(), self.hx.0, nrow * dim) };
+        self.cu.htod_async(self.x, self.hx.0 as *const u8, nrow * dim * 4)?;
+        use Arg::U32 as U;
+        use Arg::U64 as P;
+        let (f, r, w, gm) = self.f_out.pick4(nrow);
+        self.cu.launch(
+            f,
+            (self.gv.div_ceil(r) as u32, if gm > 0 { nrow.div_ceil(gm) as u32 } else { 1 }),
+            w,
+            &[P(self.out.q), P(self.out.s), P(self.logits), P(self.x), U(nrow as u32), U(dim as u32), U(0), U(1)],
+        )?;
+        self.cu.dtoh_async(self.hlog.0 as *mut u8, self.logits, nrow * self.gv * 4)?;
+        if self.gv < v {
+            m.logits_part(pool, &mut self.cpu, xn, nrow, self.gv, dst);
+        }
+        self.cu.sync()?;
+        let hl = unsafe { std::slice::from_raw_parts(self.hlog.0, nrow * self.gv) };
+        for r in 0..nrow {
+            dst[r * v..r * v + self.gv].copy_from_slice(&hl[r * self.gv..(r + 1) * self.gv]);
+        }
+        if self.apx {
+            for r in 0..nrow {
+                apx_refine(m, &mut dst[r * v..(r + 1) * v], &xn[r * dim..(r + 1) * dim], self.gv);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Plan {
     pub g: usize,
     pub gv: usize,

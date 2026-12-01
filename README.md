@@ -105,8 +105,9 @@ se aplican automáticamente.
 
 - **Arquitecturas:** Llama / Mistral, Qwen2, Qwen3, Gemma 2, Gemma 3 (ventana
   deslizante, post-normas, GELU), Granite, InternLM2, K2-Horizon (ifm), **Qwen3.5** (`qwen35`: híbrido de capas
-  recurrentes Gated DeltaNet + atención con compuerta; por ahora solo en CPU, con
-  instantáneas del estado recurrente para reutilizar la conversación entre turnos).
+  recurrentes Gated DeltaNet + atención con compuerta; FFN, logits y proyecciones Gated
+  DeltaNet en la GPU, atención y recurrencia en la CPU, con instantáneas del estado
+  recurrente para reutilizar la conversación entre turnos).
 - **Cuantizaciones:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K.
 - **Tokenizadores:** BPE de bytes (GPT-2 / Qwen / Llama 3) y SentencePiece (Llama 2, Gemma),
   leídos del propio GGUF. Verificado token a token contra una implementación de referencia.
@@ -220,6 +221,23 @@ con ~1,2 GB libres):
 | Generación libre | 7,12 | **9,78** (1,4×) |
 | Generación corrigiendo un texto | 7,18 | **11,47** (1,6×) |
 
+**Qwen3.5 con GPU** — `qwen3.5:2b-q4_K_M`, backend dedicado: la FFN (cortada por neuronas
+entre GPU y CPU), la matriz de salida y las proyecciones Gated DeltaNet van a la GPU; la
+atención y la recurrencia secuencial siguen en la CPU:
+
+| Prueba (tok/s) | Ollama | Cerberus GPU+CPU |
+|---|---|---|
+| Prompt ~200 tokens | 120,0 | 115,5 (0,96×) |
+| Prompt ~1300 tokens | 224,2 | 155,1 (0,7×) |
+| Generación libre | 13,31 | **30,29** (2,3×) |
+| Generación corrigiendo un texto | 12,91 | **29,21** (2,3×) |
+
+Frente al mismo motor en CPU (`--no-gpu`), la GPU multiplica por ~3,7 el prompt
+(42 → 157 tok/s) y por ~2 la generación (13,1 → 25-27 tok/s). En prompts largos Ollama
+gana porque hace la atención en la GPU; el resto del cálculo es más rápido aquí. Los
+logprobs de ambos coinciden con un error típico < 0,1 (máximo ~0,2) sobre el mismo prefijo
+(`python3 bench/compare_logprobs.py`).
+
 **Contexto largo** — qwen3:1.7b, contexto 16k, prompt de 8653 tokens
 (`scratchpad longctx`, ambos con caché KV cuantizada: Ollama q4_0 + flash attention,
 Cerberus int8 + Hadamard, la mitad en VRAM y el resto en RAM):
@@ -242,7 +260,7 @@ Solo CPU (`--no-gpu`, frente a Ollama con `num_gpu: 0`): a la par en prompt y ge
 2. Borrador especulativo con un modelo pequeño completo en GPU para verificar uno grande.
 3. Atención de prompt para cabezas de 256 dimensiones (Gemma) en mosaicos 2D.
 4. Esparsidad de activaciones en la parte de la CPU (opcional, con pérdida controlada).
-5. Más arquitecturas: Phi-3, MoE, YaRN; backend de GPU para las capas recurrentes de Qwen3.5.
+5. Más arquitecturas: Phi-3, MoE, YaRN; atención de Qwen3.5 en GPU para prompts largos.
 
 ## Depuración
 
