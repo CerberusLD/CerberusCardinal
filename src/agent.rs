@@ -654,14 +654,16 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
         Style::Hermes => stop.extend(["</tool_call>".to_string(), "<tool_response>".to_string()]),
         Style::Ifm => stop.extend(["</ifm|tool_call>".to_string(), "</ifm|tool_calls>".to_string()]),
     }
-    let base = vec![Message { role: "system".into(), content: system_prompt(style, o.system.as_deref()) }];
+    let mut base = vec![Message { role: "system".into(), content: system_prompt(style, o.system.as_deref()) }];
     let mut history = base.clone();
     let device = if engine.gpu.is_some() { "GPU+CPU" } else { "CPU" };
     eprintln!(
         "\n\x1b[1;31m  ◆ Cardinal\x1b[0m  agente local · \x1b[1m{model_name}\x1b[0m · contexto {} · {device}\n\
          \x1b[2m  Busca en internet, lee paginas, lee/escribe archivos y ejecuta comandos.\n\
-         \x1b[2m  /reset nueva conversacion · /auto aprobar acciones ({}) · /think razonamiento · /exit salir · Ctrl+C detiene la respuesta\x1b[0m\n",
+         \x1b[2m  Carpeta de trabajo: {}\n\
+         \x1b[2m  /reset nueva conversacion · /cd DIR carpeta de trabajo · /auto aprobar acciones ({}) · /think razonamiento · /exit salir · Ctrl+C detiene la respuesta\x1b[0m\n",
         engine.st.ctx,
+        std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default(),
         if o.auto { "si" } else { "no" }
     );
     crate::tui::install_sigint();
@@ -704,8 +706,27 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 eprintln!("(razonamiento: {})", if o.think == Some(false) { "desactivado" } else { "activado" });
                 continue;
             }
+            l if l == "/cd" || l == "/pwd" || l.starts_with("/cd ") => {
+                let arg = l.strip_prefix("/cd").unwrap_or("").trim();
+                if !arg.is_empty() && l != "/pwd" {
+                    let d = crate::config::abs(arg);
+                    match std::env::set_current_dir(&d) {
+                        Ok(()) => {
+                            // el prompt de sistema incluye la carpeta: se rehace y la conversacion sigue
+                            base[0].content = system_prompt(style, o.system.as_deref());
+                            history[0] = base[0].clone();
+                        }
+                        Err(e) => {
+                            eprintln!("\x1b[31m{}: {e}\x1b[0m", d.display());
+                            continue;
+                        }
+                    }
+                }
+                eprintln!("(carpeta de trabajo: {})", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default());
+                continue;
+            }
             "/help" | "/?" => {
-                eprintln!("/reset nueva conversacion | /auto aprobar acciones sin preguntar | /think activar o desactivar razonamiento | /exit salir");
+                eprintln!("/reset nueva conversacion | /cd DIR cambiar carpeta de trabajo | /auto aprobar acciones sin preguntar | /think activar o desactivar razonamiento | /exit salir");
                 continue;
             }
             _ => {}

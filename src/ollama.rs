@@ -11,8 +11,29 @@ pub struct Resolved {
     pub system: Option<String>,
 }
 
-pub fn models_dirs() -> Vec<PathBuf> {
+/// Carpeta propia de Cardinal (descargas y archivos .gguf sueltos).
+pub fn cardinal_dir() -> PathBuf {
+    crate::config::Config::load().models_dir()
+}
+
+/// Archivos .gguf sueltos en la carpeta de Cardinal: (nombre, ruta).
+fn loose_ggufs() -> Vec<(String, PathBuf)> {
     let mut v = Vec::new();
+    for e in std::fs::read_dir(cardinal_dir()).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && p.is_file() {
+            v.push((p.file_name().unwrap().to_string_lossy().into_owned(), p));
+        }
+    }
+    v
+}
+
+pub fn models_dirs() -> Vec<PathBuf> {
+    let cardinal = cardinal_dir();
+    let mut v = vec![cardinal.clone()];
+    if !crate::config::Config::load().use_ollama() {
+        return if cardinal.join("manifests").is_dir() { v } else { Vec::new() };
+    }
     if let Ok(d) = std::env::var("CERBERUS_MODELS") {
         v.push(PathBuf::from(d));
     }
@@ -44,7 +65,7 @@ pub fn models_dirs() -> Vec<PathBuf> {
     v
 }
 
-fn split_name(name: &str) -> (String, String, String, String) {
+pub fn split_name(name: &str) -> (String, String, String, String) {
     let (base, tag) = match name.rfind(':') {
         Some(p) if !name[p..].contains('/') => (&name[..p], &name[p + 1..]),
         _ => (name, "latest"),
@@ -67,6 +88,9 @@ pub fn resolve(name: &str) -> Result<Resolved, String> {
             params: None,
             system: None,
         });
+    }
+    if let Some((_, p)) = loose_ggufs().into_iter().find(|(n, _)| n == name || n.strip_suffix(".gguf").is_some_and(|s| s == name)) {
+        return Ok(Resolved { name: name.to_string(), path: p, params: None, system: None });
     }
     let (host, ns, model, tag) = split_name(name);
     for dir in models_dirs() {
@@ -122,6 +146,9 @@ pub fn list() -> Vec<(String, u64)> {
                 }
             }
         }
+    }
+    for (n, p) in loose_ggufs() {
+        out.push((n, std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)));
     }
     out.sort();
     out.dedup_by(|a, b| a.0 == b.0);

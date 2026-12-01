@@ -113,7 +113,7 @@ fn last_model() -> Option<String> {
 pub fn pick_model(title: &str) -> Option<String> {
     let l = ollama::list();
     if l.is_empty() {
-        eprintln!("\x1b[31mNo hay modelos.\x1b[0m Descarga uno con Ollama (`ollama pull qwen3:1.7b`) o usa `cardinal agent ruta/al/modelo.gguf`.");
+        eprintln!("\x1b[31mNo hay modelos.\x1b[0m Descarga uno con la opción «Descargar un modelo» o `cardinal pull qwen3:1.7b`.");
         return None;
     }
     let last = last_model();
@@ -279,6 +279,90 @@ fn stop_menu() {
     }
 }
 
+fn download_menu() {
+    let dir = crate::ollama::cardinal_dir();
+    eprintln!("\n\x1b[1mDescargar un modelo\x1b[0m  \x1b[2m(destino: {})\x1b[0m", dir.display());
+    eprintln!("  \x1b[2mEjemplos: qwen3:4b · gemma3:4b · llama3.2:3b · hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M · https://…/modelo.gguf\x1b[0m");
+    let Some(name) = read_line("Modelo (Enter = volver): ") else { return };
+    if name.is_empty() {
+        return;
+    }
+    eprintln!("consultando {name}...");
+    let plan = match crate::pull::plan(&name) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("\x1b[31m✗ {e}\x1b[0m");
+            return;
+        }
+    };
+    let size = if plan.total > 0 { format!("{:.2} GB", plan.total as f64 / 1e9) } else { "tamaño desconocido".into() };
+    let Some(ok) = read_line(&format!("¿Descargar {} ({size}) en {}? [S/n]: ", plan.name, dir.display())) else { return };
+    if !(ok.is_empty() || matches!(ok.to_lowercase().as_str(), "s" | "si" | "sí" | "y" | "yes")) {
+        return;
+    }
+    match crate::pull::run(&plan) {
+        Ok(n) => eprintln!("\x1b[32m✓ descargado:\x1b[0m {n} (ya aparece en «Chatear con un modelo»)"),
+        Err(e) => eprintln!("\x1b[31m✗ {e}\x1b[0m"),
+    }
+}
+
+fn ask_dir(prompt: &str) -> Option<PathBuf> {
+    let s = read_line(prompt)?;
+    if s.is_empty() {
+        return None;
+    }
+    let d = crate::config::abs(&s);
+    if !d.is_dir() {
+        let a = read_line(&format!("{} no existe. ¿Crearla? [S/n]: ", d.display()))?;
+        if !(a.is_empty() || matches!(a.to_lowercase().as_str(), "s" | "si" | "sí" | "y")) {
+            return None;
+        }
+        if let Err(e) = std::fs::create_dir_all(&d) {
+            eprintln!("\x1b[31m✗ {e}\x1b[0m");
+            return None;
+        }
+    }
+    Some(d)
+}
+
+fn settings_menu() {
+    loop {
+        let mut c = crate::config::Config::load();
+        let md = c.models_dir();
+        let wd = c.workdir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "la carpeta desde la que ejecutas cardinal".into());
+        eprintln!("\n\x1b[1mAjustes\x1b[0m");
+        eprintln!("  \x1b[1;36m1\x1b[0m  Carpeta de modelos (descargas y carga): \x1b[1m{}\x1b[0m{}", md.display(), if c.models_dir.is_none() { " \x1b[2m(por defecto)\x1b[0m" } else { "" });
+        eprintln!("  \x1b[1;36m2\x1b[0m  Usar también los modelos de Ollama: \x1b[1m{}\x1b[0m", if c.use_ollama() { "sí" } else { "no" });
+        eprintln!("  \x1b[1;36m3\x1b[0m  Carpeta de trabajo del agente: \x1b[1m{wd}\x1b[0m");
+        eprintln!("  \x1b[1;36m4\x1b[0m  Restablecer carpetas por defecto");
+        eprintln!("  \x1b[1;36m0\x1b[0m  Volver");
+        let Some(o) = read_line("Opcion: ") else { return };
+        match o.as_str() {
+            "1" => {
+                eprintln!("  \x1b[2mPuede ser una carpeta de modelos de Ollama (p. ej. ~/.ollama/models): se comparten los archivos.\x1b[0m");
+                if let Some(d) = ask_dir("Nueva carpeta de modelos: ") {
+                    c.models_dir = Some(d);
+                }
+            }
+            "2" => c.use_ollama = Some(!c.use_ollama()),
+            "3" => {
+                if let Some(d) = ask_dir("Nueva carpeta de trabajo: ") {
+                    c.workdir = Some(d);
+                }
+            }
+            "4" => {
+                c.models_dir = None;
+                c.workdir = None;
+            }
+            _ => return,
+        }
+        match c.save() {
+            Ok(()) => eprintln!("\x1b[32m✓ guardado\x1b[0m"),
+            Err(e) => eprintln!("\x1b[31m✗ no se pudo guardar: {e}\x1b[0m"),
+        }
+    }
+}
+
 pub fn run() -> Choice {
     eprintln!("\x1b[1;31m{}\x1b[0m", crate::BANNER);
     eprintln!("  \x1b[2mCardinal {} ({}) · motor de inferencia local GPU+CPU\x1b[0m", env!("CARGO_PKG_VERSION"), &crate::update::BUILD_SHA[..7.min(crate::update::BUILD_SHA.len())]);
@@ -289,7 +373,9 @@ pub fn run() -> Choice {
         eprintln!("  \x1b[1;36m1\x1b[0m  Chatear con un modelo (agente con internet, archivos y comandos)");
         eprintln!("  \x1b[1;36m2\x1b[0m  Iniciar el servidor de inferencia local (API Ollama / OpenAI)");
         eprintln!("  \x1b[1;36m3\x1b[0m  Detener un modelo cargado");
-        eprintln!("  \x1b[1;36m4\x1b[0m  Buscar actualizaciones");
+        eprintln!("  \x1b[1;36m4\x1b[0m  Descargar un modelo");
+        eprintln!("  \x1b[1;36m5\x1b[0m  Ajustes (carpeta de modelos, carpeta de trabajo)");
+        eprintln!("  \x1b[1;36m6\x1b[0m  Buscar actualizaciones");
         eprintln!("  \x1b[1;36m0\x1b[0m  Salir");
         let Some(c) = read_line("Opcion [Enter = 1]: ") else { return Choice::Exit };
         match c.as_str() {
@@ -300,7 +386,9 @@ pub fn run() -> Choice {
             }
             "2" => start_server(),
             "3" => stop_menu(),
-            "4" => {
+            "4" => download_menu(),
+            "5" => settings_menu(),
+            "6" => {
                 if let Err(e) = crate::update::cmd() {
                     eprintln!("\x1b[31m{e}\x1b[0m");
                 }

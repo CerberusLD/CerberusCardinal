@@ -2,9 +2,11 @@
 
 mod agent;
 mod chat;
+mod config;
 mod cuda;
 mod gpu;
 mod ptx;
+mod pull;
 mod engine;
 mod gguf;
 mod json;
@@ -47,7 +49,8 @@ USO:
   cardinal serve <modelo> [--port 11435]   servidor compatible con Ollama y OpenAI
   cardinal bench <modelo> [--pp 128] [--tg 64]   mide velocidad de prompt y generacion
   cardinal info  <modelo>                  metadatos y tensores del modelo
-  cardinal list                            modelos de Ollama disponibles
+  cardinal list                            modelos disponibles (carpeta de Cardinal y de Ollama)
+  cardinal pull  <modelo>                  descargar: qwen3:4b | hf.co/usuario/repo:Q4_K_M | URL .gguf
   cardinal update                          buscar y compilar la ultima version de GitHub
 
 <modelo> puede ser una ruta .gguf o un nombre de Ollama (p.ej. qwen3:1.7b-q4_K_M).
@@ -67,6 +70,7 @@ OPCIONES:
   --mlock               fija el modelo en RAM
   --prefault            carga todas las paginas del modelo antes de empezar
   --host H --port P     direccion del servidor (127.0.0.1:11435)
+  -w, --workdir DIR     agente: carpeta de trabajo (por defecto la de los ajustes o la actual)
   --auto                agente: escribir archivos y ejecutar comandos sin pedir confirmacion
   -q, --quiet           sin estadisticas
 
@@ -83,6 +87,7 @@ struct Args {
     threads: usize,
     ctx: usize,
     ctx_set: bool,
+    workdir: Option<String>,
     auto: bool,
     max_tokens: Option<usize>,
     sampler: SamplerCfg,
@@ -112,6 +117,7 @@ fn parse_args() -> Result<Args, String> {
         threads: engine::default_threads(),
         ctx: 4096,
         ctx_set: false,
+        workdir: None,
         auto: false,
         max_tokens: None,
         sampler: SamplerCfg::default(),
@@ -146,6 +152,7 @@ fn parse_args() -> Result<Args, String> {
         }
         match k {
             "-p" | "--prompt" => a.prompt = Some(val()?),
+            "-w" | "--workdir" => a.workdir = Some(val()?),
             "-t" | "--threads" => a.threads = num!(usize),
             "-c" | "--ctx" => {
                 a.ctx = num!(usize);
@@ -236,6 +243,7 @@ fn main() {
         },
         "agent" | "agente" => cmd_agent(a),
         "update" | "actualizar" => update::cmd(),
+        "pull" | "descargar" => pull::cmd(a.model.as_deref()),
         "version" | "--version" => {
             println!("cardinal {} ({})", env!("CARGO_PKG_VERSION"), update::BUILD_SHA);
             Ok(())
@@ -548,6 +556,10 @@ fn cmd_agent(mut a: Args) -> Result<(), String> {
     }
     if !a.ctx_set {
         a.ctx = 8192;
+    }
+    let wd = a.workdir.as_deref().map(config::abs).or_else(|| config::Config::load().workdir);
+    if let Some(w) = wd {
+        std::env::set_current_dir(&w).map_err(|e| format!("carpeta de trabajo {}: {e}", w.display()))?;
     }
     let name = a.model.clone().unwrap();
     let mut l = load(&a)?;

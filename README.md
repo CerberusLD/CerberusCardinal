@@ -43,7 +43,15 @@ instrucciones SIMD de tu CPU (SSSE3/AVX/F16C, y AVX2/FMA si existen).
    puerto que elijas (por defecto 11435). Sigue funcionando al cerrar el menú.
 3. **Detener un modelo cargado**: servidores de Cardinal en segundo plano y modelos que
    Ollama tenga en memoria (para liberar la VRAM).
-4. **Buscar actualizaciones**.
+4. **Descargar un modelo** sin necesitar Ollama: nombres del registro de Ollama
+   (`qwen3:4b`), GGUF de Hugging Face (`hf.co/usuario/repo:Q4_K_M`) o una URL a un `.gguf`.
+   Muestra el tamaño y pide confirmación; reanuda descargas cortadas y verifica SHA-256.
+   También: `cardinal pull <modelo>`.
+5. **Ajustes**: carpeta de modelos (donde se descargan y desde donde se cargan; por
+   defecto `~/.local/share/cardinal/models`, puede ser una carpeta de Ollama), usar o no
+   los modelos de Ollama, y carpeta de trabajo del agente. Se guardan en
+   `~/.config/cardinal/config.json`.
+6. **Buscar actualizaciones**.
 
 En el chat, una **barra de estado fija** en la última línea muestra en tiempo real la fase
 (leyendo el prompt / generando / herramienta en ejecución), los tokens por segundo, los
@@ -51,7 +59,7 @@ tokens generados, la velocidad del prompt, el contexto usado con una barra de ll
 modelo y el dispositivo. Ctrl+C detiene la respuesta en curso; en el prompt, sale.
 (`CARDINAL_NO_BAR=1` la desactiva.)
 
-`cardinal agent <modelo>` abre el agente directamente. El modelo puede usar herramientas:
+`cardinal agent <modelo>` abre el agente directamente (`-w DIR` elige la carpeta de trabajo; dentro del chat, `/cd DIR`). El modelo puede usar herramientas:
 
 | herramienta | qué hace |
 |---|---|
