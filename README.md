@@ -242,7 +242,7 @@ Solo CPU (`--no-gpu`, frente a Ollama con `num_gpu: 0`): a la par en prompt y ge
 2. Borrador especulativo con un modelo pequeño completo en GPU para verificar uno grande.
 3. Atención de prompt para cabezas de 256 dimensiones (Gemma) en mosaicos 2D.
 4. Esparsidad de activaciones en la parte de la CPU (opcional, con pérdida controlada).
-5. Más arquitecturas: Qwen3.5 (híbrida), Phi-3, MoE, YaRN.
+5. Más arquitecturas: Phi-3, MoE, YaRN; backend de GPU para las capas recurrentes de Qwen3.5.
 
 ## Depuración
 
