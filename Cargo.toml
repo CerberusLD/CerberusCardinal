@@ -1,0 +1,25 @@
+[package]
+name = "cerberus-cardinal"
+version = "0.1.0"
+edition = "2021"
+description = "CerberusCardinal: motor de inferencia LLM ultra-optimizado (GGUF, CPU SIMD, cero dependencias)"
+license = "Apache-2.0"
+repository = "https://github.com/CerberusLD/CerberusCardinal"
+build = "build.rs"
+
+[[bin]]
+name = "cardinal"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+incremental = false
+
+[profile.dev]
+opt-level = 2

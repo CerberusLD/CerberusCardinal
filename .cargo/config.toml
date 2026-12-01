@@ -1,0 +1,3 @@
+# Compila para la CPU exacta de esta maquina: habilita AVX/SSSE3/F16C (y AVX2/FMA si existen).
+[build]
+rustflags = ["-C", "target-cpu=native"]
