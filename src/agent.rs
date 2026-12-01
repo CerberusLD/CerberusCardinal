@@ -126,7 +126,7 @@ const TOOLS: &[(&str, &str, &[(&str, &str)])] = &[
     ("check_file", "Check a file for errors after writing it: syntax of Python, JavaScript, JSON and shell scripts; for HTML, the JavaScript inside <script> tags and missing local files (images, sounds, scripts, styles) it references.", &[("path", "file path")]),
     ("run_command", "Run a bash command in the working directory: git, builds, tests, running scripts, installing, moving files. Read-only and build/test commands run without asking; others may ask the user for confirmation.", &[("command", "bash command line")]),
     ("http_request", "Send an HTTP request (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS) with optional headers and body; returns the HTTP status code and response body. Use it to test the target web service: exploits, injection, fuzzing.", &[("method", "HTTP method, e.g. GET, POST, PUT, PATCH, DELETE, HEAD"), ("url", "full URL starting with http:// or https://"), ("headers", "optional JSON object of request headers, e.g. {\"Content-Type\": \"application/json\"}"), ("body", "optional request body as text")]),
-    ("web_search", "Search the internet. Returns titles, URLs and snippets.", &[("query", "search terms")]),
+    ("web_search", "Search the internet. Use this for free-text search queries; if you already have a full URL, use the fetch_url tool instead. Returns titles, URLs and snippets.", &[("query", "search terms")]),
     ("fetch_url", "Download a web page and return its readable text.", &[("url", "full URL starting with http:// or https://")]),
 ];
 
