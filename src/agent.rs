@@ -125,6 +125,7 @@ const TOOLS: &[(&str, &str, &[(&str, &str)])] = &[
     ("edit_file", "Replace one exact fragment of an existing file with new text. Best for small changes. old_text must be copied exactly from read_file output (same spaces and line breaks) and appear only once in the file.", &[("path", "file path"), ("old_text", "exact text currently in the file"), ("new_text", "text that replaces it")]),
     ("check_file", "Check a file for errors after writing it: syntax of Python, JavaScript, JSON and shell scripts; for HTML, the JavaScript inside <script> tags and missing local files (images, sounds, scripts, styles) it references.", &[("path", "file path")]),
     ("run_command", "Run a bash command in the working directory: git, builds, tests, running scripts, installing, moving files. Read-only and build/test commands run without asking; others may ask the user for confirmation.", &[("command", "bash command line")]),
+    ("http_request", "Send an HTTP request (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS) with optional headers and body; returns the HTTP status code and response body. Use it to test the target web service: exploits, injection, fuzzing.", &[("method", "HTTP method, e.g. GET, POST, PUT, PATCH, DELETE, HEAD"), ("url", "full URL starting with http:// or https://"), ("headers", "optional JSON object of request headers, e.g. {\"Content-Type\": \"application/json\"}"), ("body", "optional request body as text")]),
     ("web_search", "Search the internet. Returns titles, URLs and snippets.", &[("query", "search terms")]),
     ("fetch_url", "Download a web page and return its readable text.", &[("url", "full URL starting with http:// or https://")]),
 ];
@@ -919,6 +920,51 @@ fn fetch_url(url: &str) -> Result<String, String> {
     Ok(truncate(&t, MAX_TOOL_OUT))
 }
 
+/// Peticion HTTP completa (metodo + headers + body) para testear el servicio web.
+fn http_request(method: &str, url: &str, headers: &str, body: &str) -> Result<String, String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("la URL debe empezar por http:// o https://".into());
+    }
+    let m = method.trim().to_ascii_uppercase();
+    if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&m.as_str()) {
+        return Err(format!("metodo HTTP no soportado: {m}"));
+    }
+    let mut c = Command::new("curl");
+    c.args(["-s", "-X", m.as_str(), "-w", "\n%{http_code}", url]);
+    if !headers.trim().is_empty() {
+        if let Ok(j) = Json::parse(headers) {
+            if let Json::Obj(map) = j {
+                for (k, v) in map {
+                    if let Json::Str(val) = v {
+                        let h = format!("{k}: {val}");
+                        c.args(["-H", h.as_str()]);
+                    }
+                }
+            }
+        }
+    }
+    if !body.trim().is_empty() {
+        if m == "GET" || m == "HEAD" {
+            c.args(["-G", "-d", body]);
+        } else {
+            c.args(["-d", body]);
+        }
+    }
+    let (code, out) = run_capture(c, Duration::from_secs(60), MAX_TOOL_OUT)?;
+    let mut b = String::new();
+    for p in out.split('\n') {
+        b.push_str(p);
+        b.push('\n');
+    }
+    let b = b.trim_end_matches('\n').to_string();
+    let st = out.rsplit('\n').next().unwrap_or("").trim().to_string();
+    if !st.is_empty() && st.chars().all(|ch| ch.is_ascii_digit()) && st.parse::<u16>().is_ok() {
+        Ok(format!("HTTP {st}\n{}", b))
+    } else {
+        Ok(format!("HTTP ? \n{}", b))
+    }
+}
+
 fn read_file(p: &str) -> Result<String, String> {
     let b = std::fs::read(expand_path(p)).map_err(|e| format!("{p}: {e}"))?;
     Ok(truncate(&String::from_utf8_lossy(&b), MAX_TOOL_OUT))
@@ -1171,6 +1217,7 @@ fn exec_tool(c: &Call, auto: bool) -> String {
                 }
             }
         }
+        "http_request" | "http" | "request" | "fetch_api" => http_request(arg(c, "method"), arg(c, "url"), arg(c, "headers"), arg(c, "body")),
         "run_command" | "shell" | "bash" => {
             let raw = arg(c, "command");
             // los scripts python se ejecutan con el interprete explicito: `./x.py` -> `python3 ./x.py`
