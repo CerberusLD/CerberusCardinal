@@ -52,7 +52,8 @@ pub struct Info {
 
 pub struct StatusBar {
     pub info: Arc<Mutex<Info>>,
-    live: Arc<Live>,
+    /// Se cambia al cambiar de modelo: el hilo de la barra lee siempre la actual.
+    live: Arc<Mutex<Arc<Live>>>,
     stop: Arc<AtomicBool>,
     rows: Arc<Mutex<u16>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -154,7 +155,7 @@ impl StatusBar {
         }
         let mut sb = StatusBar {
             info: Arc::new(Mutex::new(info)),
-            live,
+            live: Arc::new(Mutex::new(live)),
             stop: Arc::new(AtomicBool::new(false)),
             rows: Arc::new(Mutex::new(0)),
             handle: None,
@@ -171,7 +172,10 @@ impl StatusBar {
         sb.handle = Some(std::thread::spawn(move || {
             while !stop.load(Relaxed) {
                 if let Some((r, c)) = sys::term_size() {
-                    let txt = render(&live, &info.lock().unwrap(), c as usize);
+                    let txt = {
+                        let l = live.lock().unwrap();
+                        render(&l, &info.lock().unwrap(), c as usize)
+                    };
                     let mut o = std::io::stdout().lock();
                     let mut prev = rws.lock().unwrap();
                     let mut s = String::new();
@@ -188,6 +192,11 @@ impl StatusBar {
             }
         }));
         Some(sb)
+    }
+
+    /// Apunta la barra al progreso del motor actual (al cambiar de modelo).
+    pub fn set_live(&self, live: Arc<Live>) {
+        *self.live.lock().unwrap() = live;
     }
 }
 

@@ -196,6 +196,39 @@ pub struct AgentOpts {
     pub max_steps: usize,
 }
 
+/// Modelo ya cargado, listo para sustituir al actual sin reiniciar el agente.
+/// Lo construye quien llama a `run` (main), porque sabe resolver rutas y leer la
+/// configuracion guardada de cada modelo.
+pub struct LoadedModel {
+    pub engine: Engine,
+    pub sampler: SamplerCfg,
+    pub stops: Vec<String>,
+    pub system: Option<String>,
+    pub max_tokens: usize,
+    pub max_steps: usize,
+}
+
+/// Estilo de llamada a herramientas segun la plantilla del modelo.
+fn style_of(engine: &Engine) -> Style {
+    if engine.template == crate::chat::Template::Ifm {
+        Style::Ifm
+    } else if engine.xml_tools {
+        Style::Xml
+    } else {
+        Style::Hermes
+    }
+}
+
+/// Tokens de parada: los del modelo mas los cierres de su formato de herramientas.
+fn stop_tokens(style: Style, base: &[String]) -> Vec<String> {
+    let mut v = base.to_vec();
+    match style {
+        Style::Hermes | Style::Xml => v.extend(["</tool_call>".to_string(), "<tool_response>".to_string()]),
+        Style::Ifm => v.extend(["</ifm|tool_call>".to_string(), "</ifm|tool_calls>".to_string()]),
+    }
+    v
+}
+
 fn today() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     // dias civiles desde 1970-01-01 (algoritmo de H. Hinnant)
@@ -2189,35 +2222,37 @@ impl Printer {
     }
 }
 
-pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut AgentOpts, model_name: &str) -> Result<(), String> {
-    let style = if engine.template == crate::chat::Template::Ifm {
-        Style::Ifm
-    } else if engine.xml_tools {
-        Style::Xml
-    } else {
-        Style::Hermes
-    };
+/// Bucle interactivo del agente. `engine` se recibe por valor para poder soltarlo
+/// (liberar RAM/VRAM) y sustituirlo por otro modelo con `/model` sin reiniciar el
+/// programa; `loader` sabe cargar un modelo por nombre.
+pub fn run(
+    mut engine: Engine,
+    sampler: &mut SamplerCfg,
+    stops: &[String],
+    o: &mut AgentOpts,
+    model_name: &str,
+    loader: &mut dyn FnMut(&str) -> Result<LoadedModel, String>,
+) -> Result<(), String> {
+    let mut style = style_of(&engine);
     // Qwen3.5: sin razonamiento salvo que se pida (como su plantilla oficial); es mas rapido
     // y el modelo pequeño divaga menos.
     if o.think.is_none() && engine.think_opt_in {
         o.think = Some(false);
     }
-    let mut stop = stops.to_vec();
-    match style {
-        Style::Hermes | Style::Xml => stop.extend(["</tool_call>".to_string(), "<tool_response>".to_string()]),
-        Style::Ifm => stop.extend(["</ifm|tool_call>".to_string(), "</ifm|tool_calls>".to_string()]),
-    }
+    let mut stop = stop_tokens(style, stops);
     let mut goal: Option<String> = None;
     let mut autocompact: Option<usize> = Some((engine.st.ctx * 3 / 4).max(1024));
+    let mut autocompact_custom = false;
     let mut base = vec![Message { role: "system".into(), content: system_prompt(style, o.system.as_deref(), None) }];
     let mut history = base.clone();
-    let device = if engine.uses_gpu() { "GPU+CPU" } else { "CPU" };
+    let mut current = model_name.to_string();
+    let mut device = if engine.uses_gpu() { "GPU+CPU" } else { "CPU" };
     let ac = autocompact.map(|n| format!("{n} tok")).unwrap_or_else(|| "off".into());
     eprintln!(
-        "\n\x1b[1;31m  ◆ Cardinal\x1b[0m  agente local · \x1b[1m{model_name}\x1b[0m · contexto {} · {device}\n\
+        "\n\x1b[1;31m  ◆ Cardinal\x1b[0m  agente local · \x1b[1m{current}\x1b[0m · contexto {} · {device}\n\
          \x1b[2m  Agente de ingenieria: busca en internet, lee/escribe archivos, ejecuta comandos y verifica el resultado.\n\
          \x1b[2m  Carpeta de trabajo: {}\n\
-         \x1b[2m  /goal TEXTO · /compact [N] · /autocompact N|off · /reset · /cd DIR · /auto · /think · /exit · /help\n\
+         \x1b[2m  /model [MODELO] · /goal TEXTO · /compact [N] · /autocompact N|off · /reset · /cd DIR · /auto · /think · /exit · /help\n\
          \x1b[2m  Lectura y build/test sin preguntar; el resto pide confirmacion (o /auto). Auto-compact: {ac}. Ctrl+C detiene.\x1b[0m\n",
         engine.st.ctx,
         std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()
@@ -2225,7 +2260,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
     crate::tui::install_sigint();
     let bar = crate::tui::StatusBar::new(
         engine.live.clone(),
-        crate::tui::Info { model: model_name.to_string(), ctx: engine.st.ctx, device: device.into(), auto: o.auto, ..Default::default() },
+        crate::tui::Info { model: current.clone(), ctx: engine.st.ctx, device: device.into(), auto: o.auto, ..Default::default() },
     );
     let set_info = |f: &dyn Fn(&mut crate::tui::Info)| {
         if let Some(b) = &bar {
@@ -2285,7 +2320,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 crate::tui::INTERRUPT.store(false, Relaxed);
                 crate::tui::BUSY.store(1, Relaxed);
                 eprintln!("\x1b[2m(compactando a ~{target} tokens...)\x1b[0m");
-                match compact_history(engine, &mut history, &base[0], target, sampler) {
+                match compact_history(&mut engine, &mut history, &base[0], target, sampler) {
                     Ok((b, a)) => eprintln!("(contexto compactado: {b} -> {a} tokens)"),
                     Err(e) => eprintln!("\x1b[33m(no se pudo compactar: {e})\x1b[0m"),
                 }
@@ -2299,6 +2334,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 eprintln!("(auto-compact: {})", autocompact.map(|n| format!("{n} tokens")).unwrap_or_else(|| "desactivado".into()));
             } else if matches!(arg.as_str(), "off" | "no" | "0" | "nunca" | "desactivar") {
                 autocompact = None;
+                autocompact_custom = true;
                 eprintln!("(auto-compact desactivado)");
             } else if let Some(n) = parse_amount(&arg) {
                 let ctx = engine.st.ctx;
@@ -2310,6 +2346,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                     n.max(512)
                 };
                 autocompact = Some(n);
+                autocompact_custom = true;
                 eprintln!("(auto-compact: {n} tokens)");
             } else {
                 eprintln!("\x1b[33m(cantidad no valida: {arg}; usa p.ej. /autocompact 16000 o /autocompact off)\x1b[0m");
@@ -2326,6 +2363,86 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 history = base.clone();
                 engine.reset();
                 eprintln!("(conversacion reiniciada)");
+                continue;
+            }
+            l if l == "/model" || l == "/modelo" || l.starts_with("/model ") || l.starts_with("/modelo ") => {
+                let arg = l.strip_prefix("/model").or_else(|| l.strip_prefix("/modelo")).unwrap_or("").trim();
+                let target = if arg.is_empty() {
+                    eprintln!("(modelo actual: {current})");
+                    match crate::menu::pick_model("¿Con qué modelo quieres continuar?") {
+                        Some(m) => m,
+                        None => {
+                            eprintln!("(sin cambios)");
+                            continue;
+                        }
+                    }
+                } else {
+                    arg.to_string()
+                };
+                if target == current {
+                    eprintln!("(ya estas usando {current})");
+                    continue;
+                }
+                eprintln!("\x1b[2m(cambiando a {target}: se libera {current} y se carga el nuevo modelo...)\x1b[0m");
+                // se suelta el motor actual antes de cargar el siguiente para no
+                // necesitar el doble de RAM/VRAM en el cambio
+                drop(engine);
+                let (lm, switched) = match loader(&target) {
+                    Ok(m) => (m, true),
+                    Err(e) => {
+                        eprintln!("\x1b[31mno se pudo cargar {target}: {e}\x1b[0m");
+                        eprintln!("\x1b[2m(recuperando {current}...)\x1b[0m");
+                        match loader(&current) {
+                            Ok(m) => (m, false),
+                            Err(e2) => return Err(format!("no se pudo cargar {target} ({e}) ni volver a {current} ({e2})")),
+                        }
+                    }
+                };
+                engine = lm.engine;
+                *sampler = lm.sampler;
+                style = style_of(&engine);
+                stop = stop_tokens(style, &lm.stops);
+                o.system = lm.system;
+                o.max_tokens = lm.max_tokens;
+                o.max_steps = lm.max_steps;
+                if o.think.is_none() && engine.think_opt_in {
+                    o.think = Some(false);
+                }
+                if !autocompact_custom {
+                    autocompact = Some((engine.st.ctx * 3 / 4).max(1024));
+                }
+                device = if engine.uses_gpu() { "GPU+CPU" } else { "CPU" };
+                if switched {
+                    current = target;
+                }
+                // el prompt de sistema depende del formato de herramientas del modelo
+                base[0].content = system_prompt(style, o.system.as_deref(), goal.as_deref());
+                history[0] = base[0].clone();
+                if let Some(b) = &bar {
+                    b.set_live(engine.live.clone());
+                }
+                set_info(&|i| {
+                    i.model = current.clone();
+                    i.ctx = engine.st.ctx;
+                    i.device = device.into();
+                });
+                let ac2 = autocompact.map(|n| format!("{n} tok")).unwrap_or_else(|| "off".into());
+                if switched {
+                    eprintln!(
+                        "\x1b[1;32m(modelo cambiado a {current})\x1b[0m · contexto {} · {device} · max {} tok · auto-compact: {ac2}\n\
+                         \x1b[2m(historial conservado; si el nuevo modelo se lia con el formato anterior, usa /reset)\x1b[0m",
+                        engine.st.ctx, o.max_tokens
+                    );
+                } else {
+                    eprintln!("\x1b[33m(se mantiene {current})\x1b[0m");
+                }
+                let used = estimate_history(&engine, &history);
+                if used + 256 >= engine.st.ctx {
+                    eprintln!(
+                        "\x1b[33m(aviso: el historial ocupa ~{used} tok y el contexto de {current} es {}; se recortara al generar. Usa /reset para empezar limpio.)\x1b[0m",
+                        engine.st.ctx
+                    );
+                }
                 continue;
             }
             "/auto" => {
@@ -2361,7 +2478,8 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
             }
             "/help" | "/?" => {
                 eprintln!(
-                    "/goal [TEXTO|clear] fija o borra un objetivo persistente · /compact [N] resume la conversacion ahora \
+                    "/model [MODELO] cambia de modelo sin salir (sin argumento abre la lista) · \
+                     /goal [TEXTO|clear] fija o borra un objetivo persistente · /compact [N] resume la conversacion ahora \
                      (objetivo ~N tokens) · /autocompact N|off compacta sola al llegar a N tokens\n\
                      /reset nueva conversacion · /cd DIR cambiar carpeta de trabajo · /auto aprobar todo sin preguntar \
                      · /think razonamiento · /exit salir\n\
@@ -2377,13 +2495,13 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
         crate::tui::BUSY.store(1, Relaxed);
         // auto-compact: si el contexto se acerca al limite, resumir antes de generar
         if let Some(th) = autocompact {
-            let used = estimate_history(engine, &history);
+            let used = estimate_history(&engine, &history);
             if used >= th {
                 let target = ((th * 3 / 5).max(1024)).min(engine.st.ctx.saturating_sub(256));
                 // el mensaje actual no se resume: se aparta y se vuelve a añadir despues
                 let last = history.pop();
                 eprintln!("\x1b[2m(contexto {used} >= {th}; compactando a ~{target}...)\x1b[0m");
-                match compact_history(engine, &mut history, &base[0], target, sampler) {
+                match compact_history(&mut engine, &mut history, &base[0], target, sampler) {
                     Ok((b, a)) => eprintln!("(contexto compactado: {b} -> {a} tokens)"),
                     Err(e) => eprintln!("\x1b[33m(no se pudo compactar: {e})\x1b[0m"),
                 }

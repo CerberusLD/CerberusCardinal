@@ -494,6 +494,13 @@ fn load(a: &Args) -> Result<Loaded, String> {
 
 fn load_with(a: &Args, ctx: usize) -> Result<Loaded, String> {
     let name = a.model.as_deref().ok_or("falta el modelo (ruta .gguf o nombre de Ollama)")?;
+    load_named(a, name, ctx, true)
+}
+
+/// Carga un modelo por nombre. `cli_overrides` aplica los ajustes de la linea de
+/// comandos (-s, --temp, ...) solo al modelo inicial; al cambiar de modelo dentro
+/// del agente se usan los del propio modelo (Modelfile + configuracion guardada).
+fn load_named(a: &Args, name: &str, ctx: usize, cli_overrides: bool) -> Result<Loaded, String> {
     let r = ollama::resolve(name)?;
     let opts = EngineOpts { threads: a.threads, ctx, mlock: a.mlock, prefault: a.prefault, verbose: !a.quiet, spec_draft: a.draft, gpu: a.gpu, gpu_frac: a.gpu_frac };
     let engine = Engine::load(&r.path, &r.name, &opts)?;
@@ -504,29 +511,49 @@ fn load_with(a: &Args, ctx: usize) -> Result<Loaded, String> {
     if let Some(p) = &r.params {
         ollama::apply_params(p, &mut sampler, &mut stop);
     }
-    if let Some(s) = saved_model_cfg(a).and_then(|c| c.sampler) {
+    if let Some(s) = config::Config::load().agent_cfg(name).and_then(|c| c.sampler) {
         sampler = s;
     }
-    for k in &a.sampler_set {
-        match *k {
-            "temperature" => sampler.temperature = a.sampler.temperature,
-            "top_k" => sampler.top_k = a.sampler.top_k,
-            "top_p" => sampler.top_p = a.sampler.top_p,
-            "min_p" => sampler.min_p = a.sampler.min_p,
-            "repeat_penalty" => sampler.repeat_penalty = a.sampler.repeat_penalty,
-            "repeat_last_n" => sampler.repeat_last_n = a.sampler.repeat_last_n,
-            "presence_penalty" => sampler.presence_penalty = a.sampler.presence_penalty,
-            "frequency_penalty" => sampler.frequency_penalty = a.sampler.frequency_penalty,
-            "seed" => sampler.seed = a.sampler.seed,
-            "mirostat" => sampler.mirostat = a.sampler.mirostat,
-            "mirostat_tau" => sampler.mirostat_tau = a.sampler.mirostat_tau,
-            "mirostat_eta" => sampler.mirostat_eta = a.sampler.mirostat_eta,
-            "mirostat_m" => sampler.mirostat_m = a.sampler.mirostat_m,
-            _ => {}
+    if cli_overrides {
+        for k in &a.sampler_set {
+            match *k {
+                "temperature" => sampler.temperature = a.sampler.temperature,
+                "top_k" => sampler.top_k = a.sampler.top_k,
+                "top_p" => sampler.top_p = a.sampler.top_p,
+                "min_p" => sampler.min_p = a.sampler.min_p,
+                "repeat_penalty" => sampler.repeat_penalty = a.sampler.repeat_penalty,
+                "repeat_last_n" => sampler.repeat_last_n = a.sampler.repeat_last_n,
+                "presence_penalty" => sampler.presence_penalty = a.sampler.presence_penalty,
+                "frequency_penalty" => sampler.frequency_penalty = a.sampler.frequency_penalty,
+                "seed" => sampler.seed = a.sampler.seed,
+                "mirostat" => sampler.mirostat = a.sampler.mirostat,
+                "mirostat_tau" => sampler.mirostat_tau = a.sampler.mirostat_tau,
+                "mirostat_eta" => sampler.mirostat_eta = a.sampler.mirostat_eta,
+                "mirostat_m" => sampler.mirostat_m = a.sampler.mirostat_m,
+                _ => {}
+            }
         }
     }
-    let system = a.system.clone().or(r.system);
+    let system = if cli_overrides { a.system.clone().or(r.system) } else { r.system };
     Ok(Loaded { engine, sampler, stop, system })
+}
+
+/// Configuracion de un modelo: la guardada o, si no hay, la recomendada.
+fn model_cfg(conf: &config::Config, name: &str) -> config::AgentCfg {
+    let rec = agent::recommended(name);
+    let mut cfg = conf.agent_cfg(name).unwrap_or(config::AgentCfg {
+        ctx: rec.ctx,
+        max_steps: rec.max_steps,
+        max_tokens: 0,
+        sampler: None,
+    });
+    if cfg.ctx == 0 {
+        cfg.ctx = rec.ctx;
+    }
+    if cfg.max_steps == 0 {
+        cfg.max_steps = rec.max_steps;
+    }
+    cfg
 }
 
 /// Maximo de tokens por respuesta: -n de la linea de comandos o el guardado del modelo.
@@ -721,15 +748,9 @@ fn cmd_agent(mut a: Args) -> Result<(), String> {
     let name = a.model.clone().unwrap();
     // Configuracion inicial: la guardada del modelo o la recomendada; las opciones de
     // la linea de comandos (-c, -n, --max-steps) mandan sobre ella.
-    let rec = agent::recommended(&name);
     let mut conf = config::Config::load();
     let saved = conf.agent_cfg(&name);
-    let mut cfg = saved.clone().unwrap_or(config::AgentCfg {
-        ctx: rec.ctx,
-        max_steps: rec.max_steps,
-        max_tokens: 0,
-        sampler: None,
-    });
+    let mut cfg = model_cfg(&conf, &name);
     if a.ctx_set {
         cfg.ctx = a.ctx;
     }
@@ -778,7 +799,31 @@ fn cmd_agent(mut a: Args) -> Result<(), String> {
         system: l.system.take(),
         max_steps: std::env::var("CARDINAL_MAX_STEPS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(cfg.max_steps),
     };
-    agent::run(&mut l.engine, &l.sampler, &l.stop, &mut o, &name)
+    // Cargador para /model: resuelve el nombre, usa su configuracion guardada (o la
+    // recomendada), guarda la eleccion y devuelve el motor listo para el agente.
+    let mut loader = |target: &str| -> Result<agent::LoadedModel, String> {
+        let mut c = config::Config::load();
+        let cfg = model_cfg(&c, target);
+        let lm = load_named(&a, target, cfg.ctx, false)?;
+        if c.set_agent_cfg(target, &cfg).is_ok() {
+            let _ = c.save();
+        }
+        let p = config_model_path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(&p, target);
+        let max_steps = std::env::var("CARDINAL_MAX_STEPS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(cfg.max_steps);
+        Ok(agent::LoadedModel {
+            engine: lm.engine,
+            sampler: lm.sampler,
+            stops: lm.stop,
+            system: lm.system,
+            max_tokens: cfg.max_tokens,
+            max_steps,
+        })
+    };
+    agent::run(l.engine, &mut l.sampler, &l.stop, &mut o, &name, &mut loader)
 }
 
 fn cmd_serve(a: &Args) -> Result<(), String> {

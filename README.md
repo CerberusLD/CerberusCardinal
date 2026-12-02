@@ -96,6 +96,10 @@ Los comandos con redirecciones, sustituciones o encadenamientos inseguros se cla
 
 Comandos dentro del chat: `/reset`, `/auto` (aprobar escrituras y comandos sin preguntar;
 también `--auto`), `/think` (activar o desactivar el razonamiento), `/exit`.
+- `/model [MODELO]` cambia de modelo sin salir del agente (sin argumento abre la lista de modelos
+  disponibles). Libera el modelo actual antes de cargar el nuevo para no necesitar el doble de
+  RAM/VRAM, aplica la configuración guardada del nuevo modelo y conserva la conversación; si el
+  modelo nuevo tiene menos contexto, avisa y recorta al generar (o usa `/reset` para empezar limpio).
 - `/goal TEXTO` fija un **objetivo persistente** (se inyecta en el prompt de sistema y el agente
   sigue trabajando hacia él en cada turno); `/goal clear` lo borra.
 - `/compact [N]` resume la conversación actual en un handoff de ~N tokens (por defecto, la mitad del
