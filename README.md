@@ -67,10 +67,24 @@ modelo y el dispositivo. Ctrl+C detiene la respuesta en curso; en el prompt, sal
 | herramienta | qué hace |
 |---|---|
 | `web_search` | busca en internet (Bing por defecto; si falla, DuckDuckGo, la API instantánea de DuckDuckGo y la API de Wikipedia; opcional: tu SearXNG con `CARDINAL_SEARXNG=https://…` o la API de Brave con `BRAVE_API_KEY`; `CARDINAL_SEARCH=bing|ddg|wiki` fuerza el motor) |
-| `fetch_url` | descarga una página y la convierte en texto |
-| `read_file` / `list_dir` | lee archivos y carpetas |
+| `fetch_url` | descarga una página, la convierte en texto y la devuelve por trozos (`max_chars`, `offset`) |
+| `http_request` | petición HTTP con método, headers y body; devuelve estado, tipo, tamaño y como máximo `max_chars` del cuerpo (4000 por defecto) desde `offset`. No repite cuerpos idénticos |
+| `read_file` | lee **solo una parte** de un archivo (`start`, `limit`, `numbers`); por defecto 150 líneas, máximo 400 |
+| `find_files` | localiza archivos por nombre o glob (`*.rs`, `main`, …) |
+| `search_files` | busca texto o regex **dentro** de archivos (como `grep -rn`), con `include`, `context` y `limit` |
+| `list_dir` | lista una carpeta |
 | `write_file` | crea o sobrescribe archivos (pide confirmación) |
+| `edit_file` | sustituye un fragmento exacto y único de un archivo |
+| `edit_lines` / `insert_lines` / `append_file` | edita rangos de líneas, inserta texto en una posición o añade al final, sin reescribir todo el archivo |
+| `check_file` | comprueba sintaxis (Python, JavaScript, JSON, shell, HTML) y recursos locales |
 | `run_command` | ejecuta un comando de bash (pide confirmación salvo política; límite de 120 s, `CARDINAL_CMD_TIMEOUT`) |
+
+Las herramientas de lectura y red están **acotadas a propósito**. `read_file` devuelve 150 líneas por
+defecto (máximo 400) y recorta las líneas gigantes (JavaScript minificado) a 2000 caracteres;
+`http_request`/`fetch_url` recortan el cuerpo. Si el modelo necesita más, debe pedir el siguiente
+rango o tramo (`start`, `offset`). Además, si dos peticiones seguidas devuelven el mismo cuerpo
+(típico de una SPA que responde con `index.html` a cualquier ruta), la segunda no se vuelve a
+volcar: se avisa de que es idéntica para no llenar el contexto.
 
 El agente es autónomo en software de verdad: **actúa en vez de adivinar**. Cuando la tarea
 depende del código o del sistema, inspecciona con herramientas (`ls`, `cat`, `grep`, `git status`,
@@ -90,8 +104,9 @@ también `--auto`), `/think` (activar o desactivar el razonamiento), `/exit`.
   contexto, p. ej. 6144 en un contexto de 8192); `/autocompact off` lo desactiva.
 
 El bucle del agente permite hasta **40 pasos de herramientas por turno**
-(`CARDINAL_MAX_STEPS`) y el output de herramientas llega a **10000 caracteres**
-(`MAX_TOOL_OUT`); cada comando tiene timeout configurable (`CARDINAL_CMD_TIMEOUT`, 120 s por defecto).
+(`CARDINAL_MAX_STEPS`) y cada herramienta acota su salida (lecturas por rangos, cuerpos HTTP de
+como máximo 4000 caracteres por defecto, `MAX_TOOL_OUT` de 10000 como tope final); cada comando
+tiene timeout configurable (`CARDINAL_CMD_TIMEOUT`, 120 s por defecto).
 El contexto se mantiene por debajo del límite con auto-compact (resumen incremental con tramo reciente
 conservado).
 

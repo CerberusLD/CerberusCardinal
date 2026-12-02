@@ -8,12 +8,26 @@ use crate::chat::Message;
 use crate::engine::{Engine, GenRequest};
 use crate::json::Json;
 use crate::sampler::SamplerCfg;
-use std::io::{BufRead, IsTerminal, Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_TOOL_OUT: usize = 10_000;
+/// Lectura de archivos por partes: por defecto solo se devuelven estas lineas.
+const READ_LINES_DEFAULT: usize = 150;
+const READ_LINES_MAX: usize = 400;
+const READ_CHARS_DEFAULT: usize = 8_000;
+const READ_CHARS_MAX: usize = 9_000;
+/// Una linea minificada (JS, JSON, CSV) no puede copar toda la lectura.
+const MAX_LINE_CHARS: usize = 2_000;
+/// Respuestas web: nunca se vuelca la pagina entera en el contexto.
+const HTTP_CHARS_DEFAULT: usize = 4_000;
+const HTTP_CHARS_MAX: usize = 9_000;
+const FETCH_CHARS_DEFAULT: usize = 6_000;
+const FETCH_CHARS_MAX: usize = 9_000;
+const SEARCH_LINES_DEFAULT: usize = 120;
+const SEARCH_LINES_MAX: usize = 400;
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
 /// Tiempo maximo de un comando de shell (CARDINAL_CMD_TIMEOUT, 120 s por defecto).
@@ -197,17 +211,21 @@ fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-const TOOLS: &[(&str, &str, &[(&str, &str)])] = &[
-    ("list_dir", "List the files in a folder (with sizes). Start here when exploring a project.", &[("path", "folder path, '.' for the working directory")]),
-    ("read_file", "Read a text file. Always read a file before changing, fixing or explaining it.", &[("path", "file path")]),
-    ("search_files", "Search for a text or regular expression in all files under a folder (like grep -rn). Returns matching lines with file and line number.", &[("pattern", "text or regex to search for"), ("path", "folder or file to search, '.' for the working directory")]),
-    ("write_file", "Create a file or replace it completely with the given content. Use it for new files and for rewrites. The content must be the COMPLETE file: never use placeholders like '...' or '// rest of the code'.", &[("path", "file path"), ("content", "complete text content of the file")]),
-    ("edit_file", "Replace one exact fragment of an existing file with new text. Best for small changes. old_text must be copied exactly from read_file output (same spaces and line breaks) and appear only once in the file.", &[("path", "file path"), ("old_text", "exact text currently in the file"), ("new_text", "text that replaces it")]),
-    ("check_file", "Check a file for errors after writing it: syntax of Python, JavaScript, JSON and shell scripts; for HTML, the JavaScript inside <script> tags and missing local files (images, sounds, scripts, styles) it references.", &[("path", "file path")]),
-    ("run_command", "Run a bash command in the working directory: git, builds, tests, running scripts, installing, moving files. Read-only and build/test commands run without asking; others may ask the user for confirmation.", &[("command", "bash command line")]),
-    ("http_request", "Send an HTTP request (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS) with optional headers and body; returns the HTTP status code and response body. Use it to test the target web service: exploits, injection, fuzzing.", &[("method", "HTTP method, e.g. GET, POST, PUT, PATCH, DELETE, HEAD"), ("url", "full URL starting with http:// or https://"), ("headers", "optional JSON object of request headers, e.g. {\"Content-Type\": \"application/json\"}"), ("body", "optional request body as text")]),
-    ("web_search", "Search the internet. Use this for free-text search queries; if you already have a full URL, use the fetch_url tool instead. Returns titles, URLs and snippets.", &[("query", "search terms")]),
-    ("fetch_url", "Download a web page and return its readable text.", &[("url", "full URL starting with http:// or https://")]),
+const TOOLS: &[(&str, &str, &[(&str, &str, bool)])] = &[
+    ("list_dir", "List the files in a folder (with sizes). Start here when exploring a project.", &[("path", "folder path, '.' for the working directory", true)]),
+    ("find_files", "Find files by name or glob under a folder (like find). Use it to locate a file before reading it, instead of listing everything.", &[("pattern", "file name or glob, e.g. '*.rs', 'main', 'package.json'", true), ("path", "folder to search, '.' for the working directory", false), ("limit", "max results, default 100", false)]),
+    ("read_file", "Read PART of a text file (not the whole file unless it is small). Large files are paginated: use start/limit to read only the lines you need. numbers=true adds line numbers, useful before edit_lines.", &[("path", "file path", true), ("start", "first line, 1-based (default 1)", false), ("limit", "how many lines, default 150 (max 400)", false), ("numbers", "true to prefix each line with its line number", false), ("max_chars", "max characters to return (default 8000, max 9000)", false)]),
+    ("search_files", "Search for text or a regular expression INSIDE files (like grep -rn). Use it before reading whole files. Returns file:line: text and can show context lines.", &[("pattern", "text or regex to search for", true), ("path", "folder or file to search, '.' for the working directory", false), ("include", "only files matching this glob, e.g. '*.rs'", false), ("context", "lines of context around each match (default 0)", false), ("limit", "max output lines, default 120", false), ("ignore_case", "true for case-insensitive search", false)]),
+    ("write_file", "Create a file or replace it completely with the given content. Use it only for new files or full rewrites. The content must be the COMPLETE file: never use placeholders like '...' or '// rest of the code'.", &[("path", "file path", true), ("content", "complete text content of the file", true)]),
+    ("edit_file", "Replace one exact fragment of an existing file with new text. Best for small, unique changes. old_text must be copied exactly from read_file output (same spaces and line breaks) and appear only once in the file.", &[("path", "file path", true), ("old_text", "exact text currently in the file", true), ("new_text", "text that replaces it", true)]),
+    ("edit_lines", "Replace an inclusive range of lines (1-based) with new_text. Read the range with read_file numbers=true first. An empty new_text deletes those lines. Use it for larger line-based changes without rewriting the whole file.", &[("path", "file path", true), ("start", "first line to replace, 1-based", true), ("end", "last line to replace, inclusive", true), ("new_text", "replacement text (may be several lines; empty deletes them)", true)]),
+    ("insert_lines", "Insert text after a given line without touching the rest of the file (after=0 inserts at the beginning).", &[("path", "file path", true), ("after", "line number after which to insert (0 = before the first line)", true), ("text", "text to insert (may be several lines)", true)]),
+    ("append_file", "Append text to the end of a file, creating it if it does not exist. Useful for logs and notes.", &[("path", "file path", true), ("content", "text to append", true)]),
+    ("check_file", "Check a file for errors after writing it: syntax of Python, JavaScript, JSON and shell scripts; for HTML, the JavaScript inside <script> tags and missing local files (images, sounds, scripts, styles) it references.", &[("path", "file path", true)]),
+    ("run_command", "Run a bash command in the working directory: git, builds, tests, running scripts, installing, moving files. Read-only and build/test commands run without asking; others may ask the user for confirmation. Output is capped: use head/tail/grep for big output.", &[("command", "bash command line", true)]),
+    ("http_request", "Send an HTTP request (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS) and return the status, content type, size and at most max_chars of the body from an optional offset. Identical repeated responses are not repeated. For HTML APIs start with a small max_chars and grep the body; never dump a full page into the context.", &[("method", "HTTP method, e.g. GET, POST, PUT, PATCH, DELETE, HEAD", true), ("url", "full URL starting with http:// or https://", true), ("headers", "optional JSON object of request headers, e.g. {\"Content-Type\": \"application/json\"}", false), ("body", "optional request body as text", false), ("max_chars", "max body characters to return, default 4000 (max 9000)", false), ("offset", "character offset to continue reading the same body (default 0)", false)]),
+    ("web_search", "Search the internet. Use this for free-text search queries; if you already have a full URL, use the fetch_url tool instead. Returns titles, URLs and snippets.", &[("query", "search terms", true)]),
+    ("fetch_url", "Download a web page and return its readable text in chunks. Use max_chars/offset to read more only if needed; huge pages are never returned whole.", &[("url", "full URL starting with http:// or https://", true), ("max_chars", "max characters to return, default 6000 (max 9000)", false), ("offset", "character offset to continue reading (default 0)", false)]),
 ];
 
 /// Formato de llamada a herramientas que espera cada familia de modelos.
@@ -262,11 +280,13 @@ fn intro(extra: Option<&str>, goal: Option<&str>) -> String {
          1. You already have permission to use every tool. NEVER ask the user for permission to explore, read files or run commands, and never ask them to paste file contents: read the files yourself.\n\
          2. Do not ask clarifying questions that the files can answer. When the request is vague (\"complete the project\", \"fix it\"), inspect the files, decide what is missing or broken, and do it.\n\
          3. Act, don't announce. If you say you will do something, call the tool in that same reply. A reply without a tool call ends your turn, so only write a reply without a tool call when the whole task is finished (or truly impossible).\n\
-         4. Work in this loop until the task is done: explore (list_dir, read_file, search_files) -> change (edit_file for small fixes, write_file for new files or full rewrites) -> verify (check_file, run tests or the program with run_command) -> fix any error you find -> verify again.\n\
-         5. When you write a file, write the complete, working content. Never leave placeholders, TODOs or '...'. If the code references files that do not exist (images, sounds), either create them or change the code so it works without them (for example draw with canvas or CSS).\n\
-         6. Base everything on real tool results. Never invent file contents, command output or facts. If a tool returns an error, read it, fix the cause and try again with a different approach; do not repeat the same failing call.\n\
-         7. Do not delete the user's work or run destructive commands (rm -rf, git reset --hard, git clean, dd, mkfs, sudo...) unless the user explicitly asked.\n\
-         8. Your final answer (in the user's language) says briefly what you changed, in which files, and how you verified it.",
+         4. Inspect intelligently to keep the context small: use list_dir, find_files and search_files to locate what matters, then read ONLY the relevant range with read_file (start/limit). Never assume you need a whole file or a whole web page.\n\
+         5. Work in this loop until the task is done: explore (list_dir, find_files, search_files, read_file in ranges) -> change (edit_file for a unique fragment, edit_lines for line ranges, insert_lines/append_file for additions, write_file for new files or full rewrites) -> verify (check_file, run tests or the program with run_command) -> fix any error you find -> verify again. Before editing, read the exact region you will change (read_file with numbers=true for edit_lines).\n\
+         6. When you write a file, write the complete, working content. Never leave placeholders, TODOs or '...'. If the code references files that do not exist (images, sounds), either create them or change the code so it works without them (for example draw with canvas or CSS).\n\
+         7. Base everything on real tool results. Never invent file contents, command output or facts. If a tool returns an error, read it, fix the cause and try again with a different approach; do not repeat the same failing call.\n\
+         8. Do not delete the user's work or run destructive commands (rm -rf, git reset --hard, git clean, dd, mkfs, sudo...) unless the user explicitly asked.\n\
+         9. Tool output is capped on purpose. If it says it was truncated or that more lines/characters exist, ask for the next range (read_file start=..., fetch_url offset=..., http_request offset=..., or run_command with head/tail/grep); do not repeat the same call. For web pages start with a small max_chars. If a site keeps returning the same body for different routes (typical of a SPA returning index.html), stop probing routes blindly and look for real API endpoints, JS bundles or use run_command with curl and grep/head.\n\
+         10. Your final answer (in the user's language) says briefly what you changed, in which files, and how you verified it.",
         today(),
         workspace_snapshot()
     );
@@ -286,8 +306,8 @@ fn tools_json() -> Vec<String> {
     TOOLS
         .iter()
         .map(|(n, d, ps)| {
-            let props: Vec<String> = ps.iter().map(|(k, pd)| format!("\"{k}\": {{\"type\": \"string\", \"description\": {}}}", Json::from(pd.to_string()).dump())).collect();
-            let req: Vec<String> = ps.iter().map(|(k, _)| format!("\"{k}\"")).collect();
+            let props: Vec<String> = ps.iter().map(|(k, pd, _)| format!("\"{k}\": {{\"type\": \"string\", \"description\": {}}}", Json::from(pd.to_string()).dump())).collect();
+            let req: Vec<String> = ps.iter().filter(|(_, _, required)| *required).map(|(k, _, _)| format!("\"{k}\"")).collect();
             format!(
                 "{{\"type\": \"function\", \"function\": {{\"name\": \"{n}\", \"description\": {}, \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}",
                 Json::from(d.to_string()).dump(),
@@ -325,8 +345,8 @@ fn system_prompt(style: Style, extra: Option<&str>, goal: Option<&str>) -> Strin
             let mut s = String::from("# Tools\nYou may call one or more tools to assist with the user query.\n\nAvailable tools are:\n\n<ifm|tools>");
             for (n, d, ps) in TOOLS {
                 s += &format!("\n## {n}\n{d}\n\n**Parameters**");
-                for (k, pd) in ps.iter() {
-                    s += &format!("\n- `{k}` *(string, required)* - {pd}");
+                for (k, pd, required) in ps.iter() {
+                    s += &format!("\n- `{k}` *(string, {})* - {pd}", if *required { "required" } else { "optional" });
                 }
             }
             s += "\n</ifm|tools>\n\nWhen calling tools, you MUST follow the tool-call format below:\n\n";
@@ -1178,7 +1198,43 @@ fn web_search(q: &str) -> Result<String, String> {
     Err(format!("no se obtuvieron resultados ({})", errs.join("; ")))
 }
 
-fn fetch_url(url: &str) -> Result<String, String> {
+/// Cache del ultimo cuerpo descargado: (huella, tamano, caracteres mostrados).
+/// Evita repetir en el contexto la misma pagina cuando varias rutas devuelven el
+/// mismo index.html (SPA) o cuando el modelo insiste con la misma URL.
+static LAST_HTTP: std::sync::Mutex<Option<(u64, usize, usize)>> = std::sync::Mutex::new(None);
+static LAST_FETCH: std::sync::Mutex<Option<(u64, usize, usize)>> = std::sync::Mutex::new(None);
+
+fn fingerprint(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// True si el cuerpo es identico al anterior y no se piden mas caracteres.
+fn repeated_body(cache: &std::sync::Mutex<Option<(u64, usize, usize)>>, body: &str, shown: usize) -> bool {
+    let fp = fingerprint(body);
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    match *g {
+        Some((h, size, shown_before)) if h == fp && size == body.len() && shown <= shown_before => true,
+        _ => {
+            *g = Some((fp, body.len(), shown));
+            false
+        }
+    }
+}
+
+fn repeat_notice(status: &str, ctype: &str, size: usize) -> String {
+    format!(
+        "HTTP {status} · {ctype} · {size} bytes · cuerpo IDENTICO a la respuesta anterior.\n\
+         No repito el contenido para no llenar el contexto: es la misma pagina (probablemente el index de una SPA que responde a cualquier ruta).\n\
+         Deja de probar rutas a ciegas: busca endpoints reales en el JavaScript, usa offset/max_chars para leer otro tramo del mismo cuerpo o ejecuta run_command con curl -s URL | head/grep."
+    )
+}
+
+fn fetch_url(url: &str, max_chars: Option<usize>, offset: Option<usize>) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("la URL debe empezar por http:// o https://".into());
     }
@@ -1186,16 +1242,42 @@ fn fetch_url(url: &str) -> Result<String, String> {
     if body.trim().is_empty() {
         return Err(format!("la pagina no devolvio contenido (HTTP {status})"));
     }
-    let t = if body.contains("<html") || body.contains("<HTML") || body.contains("<body") || body.contains("<div") {
-        html_to_text(&body)
-    } else {
-        body
-    };
-    Ok(truncate(&format!("HTTP {status}\n{t}"), MAX_TOOL_OUT))
+    let is_html = body.contains("<html") || body.contains("<HTML") || body.contains("<body") || body.contains("<div");
+    let t = if is_html { html_to_text(&body) } else { body };
+    let total = t.chars().count();
+    if total == 0 {
+        return Ok(format!(
+            "HTTP {status} · text/html · 0 caracteres de texto visible\n[la pagina es probablemente una SPA: el contenido se carga con JavaScript. Usa http_request para ver el HTML/API, o busca los endpoints en los .js]"
+        ));
+    }
+    let max = max_chars.filter(|&n| n > 0).unwrap_or(FETCH_CHARS_DEFAULT).min(FETCH_CHARS_MAX);
+    let off = offset.unwrap_or(0).min(total);
+    if off == 0 && repeated_body(&LAST_FETCH, &t, max) {
+        return Ok(repeat_notice(&status.to_string(), if is_html { "text/html" } else { "text/plain" }, total));
+    }
+    let piece: String = t.chars().skip(off).take(max).collect();
+    let shown = piece.chars().count();
+    let mut out = format!("HTTP {status} · {} · {total} caracteres de texto", if is_html { "text/html" } else { "text/plain" });
+    if off > 0 || shown < total {
+        out += &format!(" · mostrando {}-{}", off, off + shown);
+    }
+    out.push('\n');
+    out.push_str(&piece);
+    if off + shown < total {
+        out += &format!(
+            "\n[... quedan {} caracteres; continua con fetch_url offset={} max_chars={}]",
+            total - off - shown,
+            off + shown,
+            max
+        );
+    }
+    Ok(truncate(&out, MAX_TOOL_OUT))
 }
 
 /// Peticion HTTP completa (metodo + headers + body) para testear el servicio web.
-fn http_request(method: &str, url: &str, headers: &str, body: &str) -> Result<String, String> {
+/// El cuerpo se escribe a un temporal y solo se devuelven `max_chars` caracteres
+/// desde `offset`, asi el modelo puede paginar respuestas grandes sin volcarlas.
+fn http_request(method: &str, url: &str, headers: &str, body: &str, max_chars: Option<usize>, offset: Option<usize>) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("la URL debe empezar por http:// o https://".into());
     }
@@ -1203,8 +1285,28 @@ fn http_request(method: &str, url: &str, headers: &str, body: &str) -> Result<St
     if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&m.as_str()) {
         return Err(format!("metodo HTTP no soportado: {m}"));
     }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("cardinal-http-{}-{stamp}.body", std::process::id()));
+    let tmp_s = tmp.to_string_lossy().to_string();
     let mut c = Command::new("curl");
-    c.args(["-s", "-X", m.as_str(), "-w", "\n%{http_code}", url]);
+    c.args([
+        "-sS",
+        "-L",
+        "--max-redirs",
+        "10",
+        "--compressed",
+        "--max-time",
+        "60",
+        "-A",
+        UA,
+        "-X",
+        m.as_str(),
+        "-o",
+        &tmp_s,
+        "-w",
+        "%{http_code}\n%{content_type}\n%{size_download}\n%{url_effective}",
+        url,
+    ]);
     if !headers.trim().is_empty() {
         if let Ok(j) = Json::parse(headers) {
             if let Json::Obj(map) = j {
@@ -1224,27 +1326,146 @@ fn http_request(method: &str, url: &str, headers: &str, body: &str) -> Result<St
             c.args(["-d", body]);
         }
     }
-    let (code, out) = run_capture(c, Duration::from_secs(60), MAX_TOOL_OUT)?;
+    let (code, meta) = run_capture(c, Duration::from_secs(75), 4096)?;
+    let mut raw = Vec::new();
+    if let Ok(f) = std::fs::File::open(&tmp) {
+        let _ = f.take(256 * 1024).read_to_end(&mut raw);
+    }
+    let _ = std::fs::remove_file(&tmp);
     if code != 0 {
-        return Err(format!("curl fallo ({code}): {}", out.trim()));
+        return Err(format!("curl fallo ({code}): {}", meta.trim()));
     }
-    let mut b = String::new();
-    for p in out.split('\n') {
-        b.push_str(p);
-        b.push('\n');
+    let mut lines = meta.lines();
+    let st = lines.next().unwrap_or("").trim().to_string();
+    let ctype = lines.next().unwrap_or("").trim().to_string();
+    let size: usize = lines.next().unwrap_or("0").trim().parse().unwrap_or(raw.len());
+    let ctype = if ctype.is_empty() { "desconocido".to_string() } else { ctype };
+    let binary = raw[..raw.len().min(8192)].contains(&0)
+        || ctype.starts_with("image/")
+        || ctype.starts_with("audio/")
+        || ctype.starts_with("video/")
+        || ctype.contains("octet-stream")
+        || ctype.contains("application/zip")
+        || ctype.contains("application/pdf");
+    if binary || (m == "HEAD" && raw.is_empty()) {
+        let why = if m == "HEAD" { "sin cuerpo (HEAD)" } else { "cuerpo binario, no se muestra" };
+        return Ok(format!("HTTP {st} · {ctype} · {size} bytes\n[{why}]"));
     }
-    let b = b.trim_end_matches('\n').to_string();
-    let st = out.rsplit('\n').next().unwrap_or("").trim().to_string();
-    if !st.is_empty() && st.chars().all(|ch| ch.is_ascii_digit()) && st.parse::<u16>().is_ok() {
-        Ok(format!("HTTP {st}\n{}", b))
-    } else {
-        Ok(format!("HTTP ? \n{}", b))
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let total = text.chars().count();
+    if total == 0 {
+        return Ok(format!("HTTP {st} · {ctype} · {size} bytes\n[sin cuerpo]"));
     }
+    let max = max_chars.filter(|&n| n > 0).unwrap_or(HTTP_CHARS_DEFAULT).min(HTTP_CHARS_MAX);
+    let off = offset.unwrap_or(0).min(total);
+    if off == 0 && repeated_body(&LAST_HTTP, &text, max) {
+        return Ok(repeat_notice(&st, &ctype, size));
+    }
+    let piece: String = text.chars().skip(off).take(max).collect();
+    let shown = piece.chars().count();
+    let mut out = format!("HTTP {st} · {ctype} · {size} bytes");
+    if off > 0 || shown < total || size > raw.len() {
+        out += &format!(" · mostrando {off}-{off2} de {total} caracteres", off2 = off + shown);
+    }
+    out.push('\n');
+    out.push_str(&piece);
+    if off + shown < total {
+        out += &format!(
+            "\n[... quedan {} caracteres; continua con http_request offset={} max_chars={}, o usa run_command con curl | head/tail/grep]",
+            total - off - shown,
+            off + shown,
+            max
+        );
+    } else if size > raw.len() {
+        out += "\n[... solo se leyeron los primeros 256 KB para no llenar el contexto]";
+    }
+    Ok(truncate(&out, MAX_TOOL_OUT))
 }
 
-fn read_file(p: &str) -> Result<String, String> {
-    let b = std::fs::read(expand_path(p)).map_err(|e| format!("{p}: {e}"))?;
-    Ok(truncate(&String::from_utf8_lossy(&b), MAX_TOOL_OUT))
+/// Lee solo una parte de un archivo de texto, con numeros de linea opcionales.
+fn read_file(p: &str, start: Option<usize>, limit: Option<usize>, numbers: Option<bool>, max_chars: Option<usize>) -> Result<String, String> {
+    if p.trim().is_empty() {
+        return Err("falta \"path\"".into());
+    }
+    let path = expand_path(p);
+    let mut f = std::fs::File::open(&path).map_err(|e| format!("{p}: {e}"))?;
+    let meta = f.metadata().map_err(|e| format!("{p}: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("{p} es una carpeta; usa list_dir"));
+    }
+    // deteccion rapida de binarios
+    let mut head = vec![0u8; 4096];
+    let n = f.read(&mut head).map_err(|e| format!("{p}: {e}"))?;
+    if head[..n].contains(&0) {
+        return Err(format!("{p} parece un archivo binario ({} bytes); usa run_command con strings, xxd o grep", meta.len()));
+    }
+    f.seek(SeekFrom::Start(0)).map_err(|e| format!("{p}: {e}"))?;
+    let start = start.unwrap_or(1).max(1);
+    let limit = limit.unwrap_or(READ_LINES_DEFAULT).clamp(1, READ_LINES_MAX);
+    let maxc = max_chars
+        .filter(|&n| n > 0)
+        .unwrap_or(READ_CHARS_DEFAULT)
+        .min(READ_CHARS_MAX)
+        .min(MAX_TOOL_OUT.saturating_sub(500));
+    let numbered = numbers.unwrap_or(false);
+    let scan_cap = 1_000_000usize;
+    let mut out = String::new();
+    let mut total = 0usize;
+    let mut capped = false;
+    let mut buf = Vec::new();
+    let mut rd = std::io::BufReader::new(f);
+    loop {
+        buf.clear();
+        let n = rd.read_until(b'\n', &mut buf).map_err(|e| format!("{p}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += 1;
+        if total >= start && total < start.saturating_add(limit) {
+            let raw_line = String::from_utf8_lossy(&buf);
+            let raw_line = raw_line.trim_end_matches(['\n', '\r']);
+            let mut line: std::borrow::Cow<str> = std::borrow::Cow::Borrowed(raw_line);
+            let chars = raw_line.chars().count();
+            if chars > MAX_LINE_CHARS {
+                let head: String = raw_line.chars().take(MAX_LINE_CHARS).collect();
+                line = std::borrow::Cow::Owned(format!("{head} … [linea recortada: {chars} caracteres]"));
+            }
+            if numbered {
+                out.push_str(&format!("{total:>6}\t{line}\n"));
+            } else {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        if total >= scan_cap {
+            capped = true;
+            break;
+        }
+    }
+    if total == 0 {
+        return Ok(format!("{p}: archivo vacio (0 bytes)"));
+    }
+    if start > total {
+        return Err(if capped {
+            format!("start={start} pero {p} tiene mas de {total} lineas (archivo muy grande)")
+        } else {
+            format!("start={start} pero {p} solo tiene {total} lineas")
+        });
+    }
+    let end = start.saturating_add(limit - 1).min(total);
+    let mut extra = String::new();
+    if out.len() > maxc {
+        out = truncate(&out, maxc);
+        extra = "\n[bloque recortado; pide un rango de lineas mas pequeno con start/limit]".to_string();
+    }
+    let more = if capped && end == total {
+        format!("\n[archivo muy grande: solo se contaron las primeras {total} lineas; hay mas]")
+    } else if end < total {
+        format!("\n[quedan {} lineas; continua con read_file start={} limit={}]", total - end, end + 1, limit)
+    } else {
+        "\n[fin del archivo]".to_string()
+    };
+    Ok(truncate(&format!("{p}: lineas {start}-{end} de {total} ({} bytes){extra}\n{out}{more}", meta.len()), MAX_TOOL_OUT))
 }
 
 fn list_dir(p: &str) -> Result<String, String> {
@@ -1262,19 +1483,88 @@ fn list_dir(p: &str) -> Result<String, String> {
         })
         .collect();
     v.sort();
-    Ok(truncate(&v.join("\n"), MAX_TOOL_OUT))
+    let total = v.len();
+    v.truncate(200);
+    let mut s = v.join("\n");
+    if total > 200 {
+        s += &format!("\n[{total} entradas; muestra 200. Usa find_files para localizar algo concreto]");
+    }
+    Ok(truncate(&s, MAX_TOOL_OUT))
 }
 
-fn search_files(pattern: &str, p: &str) -> Result<String, String> {
+/// Busca archivos por nombre o patron glob bajo una carpeta.
+fn find_files(pattern: &str, p: &str, limit: Option<usize>) -> Result<String, String> {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return Err("falta \"pattern\"".into());
+    }
+    let root = if p.trim().is_empty() { "." } else { p.trim() };
+    let limit = limit.unwrap_or(100).clamp(1, 500);
+    let mut k = Command::new("find");
+    k.arg(expand_path(root)).args(["-type", "f"]);
+    for d in [".git", "node_modules", "target", "__pycache__", ".venv", "dist", "build"] {
+        k.args(["-not", "-path", &format!("*/{d}/*")]);
+    }
+    if pat.contains('*') || pat.contains('?') || pat.contains('[') {
+        k.args(["-name", pat]);
+    } else {
+        k.args(["-iname", &format!("*{pat}*")]);
+    }
+    let (code, out) = run_capture(k, Duration::from_secs(20), MAX_TOOL_OUT)?;
+    if code != 0 {
+        return Err(out.trim().to_string());
+    }
+    let mut v: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    v.sort();
+    let total = v.len();
+    if total == 0 {
+        return Ok(format!("sin archivos que coincidan con \"{pat}\" en {root}"));
+    }
+    v.truncate(limit);
+    let mut s = v.join("\n");
+    if total > limit {
+        s += &format!("\n[{total} archivos; muestra {limit}. Afina el patron o la carpeta]");
+    }
+    Ok(truncate(&s, MAX_TOOL_OUT))
+}
+
+fn search_files(
+    pattern: &str,
+    p: &str,
+    include: Option<&str>,
+    context: Option<usize>,
+    limit: Option<usize>,
+    ignore_case: Option<bool>,
+) -> Result<String, String> {
     if pattern.is_empty() {
         return Err("falta \"pattern\"".into());
     }
     let p = if p.trim().is_empty() { "." } else { p.trim() };
+    let limit = limit.unwrap_or(SEARCH_LINES_DEFAULT).clamp(1, SEARCH_LINES_MAX);
     let mut k = Command::new("grep");
-    k.args(["-rnIE", "--color=never", "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=target", "--exclude-dir=__pycache__", "--exclude-dir=.venv", "-e", pattern, "--"]).arg(expand_path(p));
+    k.args(["-rnIE", "--color=never", "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=target", "--exclude-dir=__pycache__", "--exclude-dir=.venv"]);
+    if ignore_case.unwrap_or(false) {
+        k.arg("-i");
+    }
+    if let Some(c) = context.filter(|c| *c > 0) {
+        k.args(["-C", &c.min(10).to_string()]);
+    }
+    if let Some(inc) = include.filter(|s| !s.trim().is_empty()) {
+        k.args(["--include", inc.trim()]);
+    }
+    k.arg("-e").arg(pattern).arg("--").arg(expand_path(p));
     let (code, out) = run_capture(k, Duration::from_secs(30), MAX_TOOL_OUT)?;
     match code {
-        0 => Ok(out),
+        0 => {
+            let mut v: Vec<&str> = out.lines().collect();
+            let total = v.len();
+            v.truncate(limit);
+            let mut s = v.join("\n");
+            if total > limit {
+                s += &format!("\n[{total} lineas de resultado; muestra {limit}. Afina el patron, usa include='*.rs' o una carpeta concreta]");
+            }
+            Ok(truncate(&s, MAX_TOOL_OUT))
+        }
         1 => Ok(format!("sin coincidencias para \"{pattern}\" en {p}")),
         _ => Err(out),
     }
@@ -1318,6 +1608,109 @@ fn edit_file(path: &str, old: &str, new: &str, auto: bool) -> Result<String, Str
     let out = text.replacen(&old_s, new_s, 1);
     std::fs::write(&p, &out).map_err(|e| e.to_string())?;
     Ok(format!("{} editado: {} lineas sustituidas por {} ({} bytes en total)", p.display(), line_count(&old_s), line_count(new_s), out.len()))
+}
+
+/// Sustituye un rango de lineas (1-based, inclusivo). Un `new_text` vacio borra
+/// esas lineas. Pensado para cambios grandes sin reescribir todo el archivo.
+fn edit_lines(path: &str, start: usize, end: usize, new_text: &str, auto: bool) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("falta \"path\"".into());
+    }
+    if start == 0 || end < start {
+        return Err("rango invalido: usa start >= 1 y end >= start".into());
+    }
+    let p = expand_path(path);
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("{path}: {e}"))?;
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return Err(format!("{path} esta vacio; usa insert_lines o write_file"));
+    }
+    if start > total {
+        return Err(format!("start={start} pero {path} solo tiene {total} lineas"));
+    }
+    let end = end.min(total);
+    let q = format!("¿Reemplazar lineas {start}-{end} de {} ({} -> {} lineas)?", p.display(), end - start + 1, line_count(new_text));
+    if !auto && !ask_yes(&q)? {
+        return Err("el usuario rechazo la edicion".into());
+    }
+    let mut out_lines: Vec<String> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let n = i + 1;
+        if n == start && !new_text.is_empty() {
+            out_lines.push(new_text.trim_end_matches('\n').to_string());
+        }
+        if n < start || n > end {
+            out_lines.push((*line).to_string());
+        }
+    }
+    let mut out = out_lines.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    std::fs::write(&p, &out).map_err(|e| e.to_string())?;
+    Ok(format!("{} editado: lineas {start}-{end} reemplazadas ({} lineas antes, {} ahora)", p.display(), end - start + 1, out.lines().count()))
+}
+
+/// Inserta texto despues de una linea (after=0 lo inserta al principio).
+fn insert_lines(path: &str, after: usize, text_to_insert: &str, auto: bool) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("falta \"path\"".into());
+    }
+    if text_to_insert.is_empty() {
+        return Err("el texto a insertar esta vacio".into());
+    }
+    let p = expand_path(path);
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("{path}: {e}"))?;
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if after > total {
+        return Err(format!("after={after} pero {path} solo tiene {total} lineas"));
+    }
+    let ins: Vec<&str> = text_to_insert.trim_end_matches('\n').lines().collect();
+    let q = format!("¿Insertar {} lineas despues de la linea {} de {}?", ins.len(), after, p.display());
+    if !auto && !ask_yes(&q)? {
+        return Err("el usuario rechazo la edicion".into());
+    }
+    let mut out_lines: Vec<String> = Vec::new();
+    if after == 0 {
+        out_lines.extend(ins.iter().map(|s| s.to_string()));
+    }
+    for (i, line) in lines.iter().enumerate() {
+        out_lines.push((*line).to_string());
+        if i + 1 == after {
+            out_lines.extend(ins.iter().map(|s| s.to_string()));
+        }
+    }
+    let mut out = out_lines.join("\n");
+    if text.ends_with('\n') || after == total {
+        out.push('\n');
+    }
+    std::fs::write(&p, &out).map_err(|e| e.to_string())?;
+    Ok(format!("{} editado: {} lineas insertadas despues de la linea {} ({} lineas ahora)", p.display(), ins.len(), after, out.lines().count()))
+}
+
+/// Anade texto al final de un archivo (lo crea si no existe).
+fn append_file(path: &str, content: &str, auto: bool) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("falta \"path\"".into());
+    }
+    if content.is_empty() {
+        return Err("el contenido esta vacio".into());
+    }
+    let p = expand_path(path);
+    let exists = p.exists();
+    let q = format!("¿{} {} ({} bytes)?", if exists { "Anadir a" } else { "Crear" }, p.display(), content.len());
+    if !auto && !ask_yes(&q)? {
+        return Err("el usuario rechazo la edicion".into());
+    }
+    if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| format!("{path}: {e}"))?;
+    f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+    let total = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    Ok(format!("{}: {} bytes anadidos ({} bytes en total)", p.display(), content.len(), total))
 }
 
 /// Comprobaciones de sintaxis segun la extension.
@@ -1464,14 +1857,60 @@ fn arg<'a>(c: &'a Call, k: &str) -> &'a str {
     c.args.get(k).and_then(|v| v.str()).unwrap_or("")
 }
 
+fn arg_usize(c: &Call, k: &str) -> Option<usize> {
+    match c.args.get(k) {
+        Some(Json::Num(n)) if *n >= 0.0 => Some(*n as usize),
+        Some(Json::Str(s)) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn arg_bool(c: &Call, k: &str) -> Option<bool> {
+    match c.args.get(k) {
+        Some(Json::Bool(b)) => Some(*b),
+        Some(Json::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "si" | "sí" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        Some(Json::Num(n)) => Some(*n != 0.0),
+        _ => None,
+    }
+}
+
 fn exec_tool(c: &Call, auto: bool) -> String {
     let r = match c.name.as_str() {
         "web_search" | "search" => web_search(arg(c, "query")),
-        "fetch_url" | "fetch" | "open_url" => fetch_url(arg(c, "url")),
-        "read_file" | "view_file" | "cat" => read_file(arg(c, "path")),
+        "fetch_url" | "fetch" | "open_url" => fetch_url(arg(c, "url"), arg_usize(c, "max_chars"), arg_usize(c, "offset")),
+        "read_file" | "view_file" | "cat" | "read_lines" => {
+            read_file(arg(c, "path"), arg_usize(c, "start"), arg_usize(c, "limit"), arg_bool(c, "numbers"), arg_usize(c, "max_chars"))
+        }
         "list_dir" | "list_files" | "ls" => list_dir(arg(c, "path")),
-        "search_files" | "grep" | "search_code" => search_files(arg(c, "pattern"), arg(c, "path")),
+        "find_files" | "find" | "locate" => find_files(arg(c, "pattern"), arg(c, "path"), arg_usize(c, "limit")),
+        "search_files" | "grep" | "search_code" => {
+            let inc = arg(c, "include");
+            search_files(
+                arg(c, "pattern"),
+                arg(c, "path"),
+                if inc.is_empty() { None } else { Some(inc) },
+                arg_usize(c, "context"),
+                arg_usize(c, "limit"),
+                arg_bool(c, "ignore_case"),
+            )
+        }
         "edit_file" | "replace_in_file" | "str_replace" => edit_file(arg(c, "path"), arg(c, "old_text"), arg(c, "new_text"), auto),
+        "edit_lines" | "replace_lines" => {
+            let start = arg_usize(c, "start").or_else(|| arg_usize(c, "start_line")).unwrap_or(0);
+            let end = arg_usize(c, "end").or_else(|| arg_usize(c, "end_line")).unwrap_or(start);
+            let text = if !arg(c, "new_text").is_empty() { arg(c, "new_text") } else { arg(c, "text") };
+            edit_lines(arg(c, "path"), start, end, text, auto)
+        }
+        "insert_lines" | "insert_at" => {
+            let after = arg_usize(c, "after").or_else(|| arg_usize(c, "line")).unwrap_or(0);
+            let text = if !arg(c, "text").is_empty() { arg(c, "text") } else { arg(c, "content") };
+            insert_lines(arg(c, "path"), after, text, auto)
+        }
+        "append_file" | "append" => append_file(arg(c, "path"), arg(c, "content"), auto),
         "check_file" | "lint" | "validate_file" => check_file(arg(c, "path")),
         "write_file" | "create_file" => {
             let path = arg(c, "path");
@@ -1494,7 +1933,16 @@ fn exec_tool(c: &Call, auto: bool) -> String {
                 }
             }
         }
-        "http_request" | "http" | "request" | "fetch_api" => http_request(arg(c, "method"), arg(c, "url"), arg(c, "headers"), arg(c, "body")),
+        "http_request" | "http" | "request" | "fetch_api" => {
+            http_request(
+                arg(c, "method"),
+                arg(c, "url"),
+                arg(c, "headers"),
+                arg(c, "body"),
+                arg_usize(c, "max_chars"),
+                arg_usize(c, "offset"),
+            )
+        }
         "run_command" | "shell" | "bash" => {
             let raw = arg(c, "command");
             // los scripts python se ejecutan con el interprete explicito: `./x.py` -> `python3 ./x.py`
@@ -2278,9 +2726,99 @@ mod tests {
     #[test]
     #[ignore]
     fn live_fetch() {
-        let r = fetch_url("https://example.com/").unwrap();
+        let r = fetch_url("https://example.com/", None, None).unwrap();
         println!("{r}");
         assert!(r.starts_with("HTTP 200"), "{r}");
         assert!(r.len() > 40, "{r}");
+    }
+
+    /// Prueba real de red: `cargo test live_http_offset -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_http_offset() {
+        let a = http_request("GET", "https://example.com/", "", "", Some(200), None).unwrap();
+        println!("{a}");
+        assert!(a.starts_with("HTTP 200"), "{a}");
+        assert!(a.contains("mostrando 0-200"), "{a}");
+        let b = http_request("GET", "https://example.com/", "", "", Some(200), Some(200)).unwrap();
+        println!("{b}");
+        assert!(b.contains("mostrando 200-400"), "{b}");
+        assert!(!b.contains("cuerpo IDENTICO"), "{b}");
+    }
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("cardinal-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn read_parts() {
+        let d = tmpdir("read");
+        let f = d.join("big.txt");
+        let body: String = (1..=300).map(|i| format!("linea {i}\n")).collect();
+        std::fs::write(&f, body).unwrap();
+        let p = f.to_str().unwrap();
+        let r = read_file(p, Some(100), Some(5), Some(true), None).unwrap();
+        assert!(r.contains("lineas 100-104 de 300"), "{r}");
+        assert!(r.contains("   100\tlinea 100"), "{r}");
+        assert!(r.contains("start=105"), "{r}");
+        let r = read_file(p, Some(1), Some(2), None, None).unwrap();
+        assert!(r.contains("linea 1\nlinea 2"), "{r}");
+        assert!(!r.contains("\tlinea"), "{r}");
+        assert!(read_file(p, Some(999), None, None, None).is_err());
+        // una linea gigante (JS minificado) se recorta y no copa la lectura
+        let g = d.join("min.js");
+        std::fs::write(&g, format!("var x = \"{}\";\n", "a".repeat(5000))).unwrap();
+        let r = read_file(g.to_str().unwrap(), None, None, None, None).unwrap();
+        assert!(r.contains("linea recortada: 5011 caracteres"), "{r}");
+        assert!(r.len() < 3000, "{}", r.len());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn line_edit_tools() {
+        let d = tmpdir("editlines");
+        let f = d.join("x.txt");
+        std::fs::write(&f, "a\nb\nc\nd\n").unwrap();
+        let p = f.to_str().unwrap();
+        edit_lines(p, 2, 3, "B\nC2", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "a\nB\nC2\nd\n");
+        insert_lines(p, 0, "top", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "top\na\nB\nC2\nd\n");
+        insert_lines(p, 3, "after-b", true).unwrap();
+        assert!(std::fs::read_to_string(&f).unwrap().contains("a\nB\nafter-b\nC2"));
+        append_file(p, "end\n", true).unwrap();
+        assert!(std::fs::read_to_string(&f).unwrap().ends_with("end\n"));
+        edit_lines(p, 1, 1, "", true).unwrap();
+        assert!(!std::fs::read_to_string(&f).unwrap().starts_with("top\n"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn find_and_search() {
+        let d = tmpdir("find");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.rs"), "fn main() { let needle = 1; }\n").unwrap();
+        std::fs::write(d.join("src/b.txt"), "needle\n").unwrap();
+        let p = d.to_str().unwrap();
+        let r = find_files("*.rs", p, None).unwrap();
+        assert!(r.contains("a.rs") && !r.contains("b.txt"), "{r}");
+        let r = search_files("needle", p, Some("*.rs"), None, None, None).unwrap();
+        assert!(r.contains("a.rs") && r.contains("needle"), "{r}");
+        let r = search_files("NEEDLE", p, None, None, None, Some(true)).unwrap();
+        assert!(r.contains("a.rs") && r.contains("b.txt"), "{r}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn repeat_detection() {
+        let cache: std::sync::Mutex<Option<(u64, usize, usize)>> = std::sync::Mutex::new(None);
+        assert!(!repeated_body(&cache, "misma pagina", 100));
+        assert!(repeated_body(&cache, "misma pagina", 100));
+        // pedir mas caracteres no se bloquea
+        assert!(!repeated_body(&cache, "misma pagina", 200));
+        assert!(!repeated_body(&cache, "otra pagina", 100));
     }
 }
