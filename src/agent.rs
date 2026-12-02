@@ -462,6 +462,30 @@ fn strip_think(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// Quita los bloques de llamada a herramienta de una respuesta (para guardarla como
+/// texto final cuando ya no se permiten mas herramientas).
+fn strip_tool_call(s: &str) -> String {
+    let mut out = s.to_string();
+    for (open, close) in [("<tool_call>", "</tool_call>"), ("<ifm|tool_calls>", "</ifm|tool_calls>"), ("<ifm|tool_call>", "</ifm|tool_call>")] {
+        while let Some(a) = out.find(open) {
+            match out[a..].find(close) {
+                Some(b) => {
+                    let end = a + b + close.len();
+                    out.replace_range(a..end, "");
+                }
+                None => {
+                    out.truncate(a);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(a) = out.find("<function=") {
+        out.truncate(a);
+    }
+    out.trim().to_string()
+}
+
 fn estimate_history(engine: &Engine, history: &[Message]) -> usize {
     let text = engine.template.render(history, Some(false), "");
     engine.tok.encode(&text, true, true).len()
@@ -765,28 +789,42 @@ fn run_capture(mut cmd: Command, timeout: Duration, max: usize) -> Result<(i32, 
     Ok((code, truncate(&String::from_utf8_lossy(&out), max)))
 }
 
-fn curl(url: &str, timeout_s: u64) -> Result<String, String> {
+/// GET que devuelve (codigo HTTP, cuerpo). No falla con 4xx/5xx: el cuerpo se
+/// inspecciona para distinguir "sin resultados" de un bloqueo anti-bots.
+fn curl_status(url: &str, headers: &[String], timeout_s: u64) -> Result<(u16, String), String> {
     let mut c = Command::new("curl");
-    c.args(["-sSL", "--compressed", "--max-time", &timeout_s.to_string(), "-A", UA, url]);
-    let (code, out) = run_capture(c, Duration::from_secs(timeout_s + 5), 4 << 20)?;
-    if code != 0 {
-        return Err(format!("curl fallo ({code}): {}", out.trim()));
-    }
-    Ok(out)
-}
-
-// ------------------------------------------------------------------ herramientas
-
-fn curl_h(url: &str, headers: &[String], timeout_s: u64) -> Result<String, String> {
-    let mut c = Command::new("curl");
-    c.args(["-sSL", "--compressed", "--max-time", &timeout_s.to_string(), "-A", UA]);
+    c.args(["-sS", "-L", "--compressed", "--max-time", &timeout_s.to_string(), "-A", UA, "-w", "\n%{http_code}"]);
     for h in headers {
         c.args(["-H", h]);
     }
     c.arg(url);
     let (code, out) = run_capture(c, Duration::from_secs(timeout_s + 5), 4 << 20)?;
     if code != 0 {
-        return Err(format!("curl fallo ({code})"));
+        return Err(format!("curl fallo ({code}): {}", out.trim()));
+    }
+    let (body, status) = match out.rfind('\n') {
+        Some(p) => (&out[..p], out[p + 1..].trim()),
+        None => (out.as_str(), ""),
+    };
+    Ok((status.parse::<u16>().unwrap_or(0), body.to_string()))
+}
+
+fn curl(url: &str, timeout_s: u64) -> Result<String, String> {
+    Ok(curl_status(url, &[], timeout_s)?.1)
+}
+
+// ------------------------------------------------------------------ herramientas
+
+fn curl_h(url: &str, headers: &[String], timeout_s: u64) -> Result<String, String> {
+    let mut c = Command::new("curl");
+    c.args(["-sS", "-L", "--compressed", "--max-time", &timeout_s.to_string(), "-A", UA]);
+    for h in headers {
+        c.args(["-H", h]);
+    }
+    c.arg(url);
+    let (code, out) = run_capture(c, Duration::from_secs(timeout_s + 5), 4 << 20)?;
+    if code != 0 {
+        return Err(format!("curl fallo ({code}): {}", out.trim()));
     }
     Ok(out)
 }
@@ -797,6 +835,198 @@ fn fmt_results(items: &[(String, String, String)]) -> String {
         s += &format!("{}. {}\n   {}\n   {}\n", i + 1, t, u, d);
     }
     s
+}
+
+/// base64url sin dependencias (para las URLs de redireccion de Bing).
+fn b64url_decode(s: &str) -> Option<String> {
+    fn val(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 26,
+            b'0'..=b'9' => (c - b'0') as u32 + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        })
+    }
+    let mut out = Vec::new();
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for &c in s.as_bytes() {
+        if c == b'=' {
+            break;
+        }
+        buf = (buf << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Bing envuelve los enlaces en `bing.com/ck/a?...&u=a1<base64url>`.
+fn bing_target(href: &str) -> String {
+    if let Some(p) = href.find("u=a1") {
+        let enc = href[p + 4..].split('&').next().unwrap_or("");
+        if let Some(t) = b64url_decode(enc) {
+            if t.starts_with("http://") || t.starts_with("https://") {
+                return t;
+            }
+        }
+    }
+    href.to_string()
+}
+
+/// Extrae los resultados de la pagina HTML de Bing (`<li class="b_algo">`).
+fn parse_bing(html: &str) -> Vec<(String, String, String)> {
+    let mut res = Vec::new();
+    for block in html.split("class=\"b_algo\"").skip(1) {
+        let Some(h2) = block.find("<h2") else { continue };
+        let Some(hp) = block[h2..].find("href=\"") else { continue };
+        let hs = h2 + hp + 6;
+        let Some(he) = block[hs..].find('"') else { continue };
+        let url = bing_target(&decode_entities(&block[hs..hs + he]));
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains("bing.com/ck/a") {
+            continue;
+        }
+        let Some(gt) = block[hs + he..].find('>') else { continue };
+        let ts = hs + he + gt + 1;
+        let Some(te) = block[ts..].find("</a>") else { continue };
+        let title = html_to_text(&block[ts..ts + te]);
+        let snippet = block[ts + te..]
+            .find("<p")
+            .and_then(|p| {
+                let p = ts + te + p;
+                let gt = block[p..].find('>')? + p + 1;
+                let end = block[gt..].find("</p>")? + gt;
+                Some(html_to_text(&block[gt..end]))
+            })
+            .unwrap_or_default();
+        // Bing anade su enlace "Mas informacion" al final del fragmento.
+        let snippet = snippet.replace("Más información", "").replace("Read more", "").trim().to_string();
+        if title.is_empty() && snippet.is_empty() {
+            continue;
+        }
+        res.push((title, url, snippet));
+        if res.len() == 10 {
+            break;
+        }
+    }
+    res
+}
+
+/// Busqueda web en Bing (sin clave). Es el motor principal por defecto.
+fn search_bing(q: &str) -> Result<Vec<(String, String, String)>, String> {
+    let url = format!("https://www.bing.com/search?q={}&count=10&setlang=es", url_encode(q));
+    let (status, html) = curl_status(&url, &["Accept-Language: es-ES,es;q=0.9,en;q=0.8".into()], 20)?;
+    if matches!(status, 202 | 403 | 429) {
+        return Err(format!("Bing bloqueo la peticion (HTTP {status})"));
+    }
+    let res = parse_bing(&html);
+    if res.is_empty() {
+        let l = html.to_ascii_lowercase();
+        if l.contains("captcha") || l.contains("unusual traffic") || l.contains("anomaly") {
+            return Err("Bing pidio una verificacion anti-bots".into());
+        }
+    }
+    Ok(res)
+}
+
+/// Extrae los resultados del HTML de DuckDuckGo (result__a / result__snippet).
+fn parse_ddg(html: &str) -> Vec<(String, String, String)> {
+    let mut res = Vec::new();
+    for part in html.split("class=\"result__a\"").skip(1) {
+        let Some(h) = part.find("href=\"") else { continue };
+        let href = &part[h + 6..];
+        let href = decode_entities(&href[..href.find('"').unwrap_or(0)]);
+        let url = match href.find("uddg=") {
+            Some(p) => url_decode(href[p + 5..].split('&').next().unwrap_or("")),
+            None => href.clone(),
+        };
+        if url.contains("duckduckgo.com/y.js") || url.is_empty() {
+            continue; // anuncios
+        }
+        let title = part.find('>').map(|p| &part[p + 1..]).and_then(|t| t.find("</a>").map(|e| &t[..e])).unwrap_or("");
+        let snippet = part
+            .find("class=\"result__snippet\"")
+            .and_then(|p| part[p..].find('>').map(|q| &part[p + q + 1..]))
+            .and_then(|t| t.find("</a>").map(|e| &t[..e]))
+            .map(html_to_text)
+            .unwrap_or_default();
+        res.push((html_to_text(title), url, snippet));
+        if res.len() == 8 {
+            break;
+        }
+    }
+    res
+}
+
+/// Pagina HTML de DuckDuckGo; su anti-bots responde 202 con un reto.
+fn search_ddg(q: &str) -> Result<Vec<(String, String, String)>, String> {
+    let (status, html) = curl_status(&format!("https://html.duckduckgo.com/html/?q={}", url_encode(q)), &[], 15)?;
+    if matches!(status, 202 | 403 | 429) {
+        return Err(format!("DuckDuckGo bloqueo la peticion (HTTP {status}, anti-bots)"));
+    }
+    let res = parse_ddg(&html);
+    if res.is_empty() {
+        let l = html.to_ascii_lowercase();
+        if l.contains("anomaly") || l.contains("challenge") || l.contains("captcha") {
+            return Err("DuckDuckGo pidio una verificacion anti-bots".into());
+        }
+    }
+    Ok(res)
+}
+
+/// API instantanea de DuckDuckGo: util para definiciones y temas con ficha.
+fn search_ddg_api(q: &str) -> Result<Vec<(String, String, String)>, String> {
+    let j = Json::parse(&curl_h(
+        &format!("https://api.duckduckgo.com/?q={}&format=json&no_html=1&skip_disambig=1", url_encode(q)),
+        &[],
+        12,
+    )?)?;
+    fn topics(v: &Json, out: &mut Vec<(String, String, String)>) {
+        for t in v.arr().unwrap_or(&[]) {
+            let text = t.get("Text").and_then(|v| v.str()).unwrap_or("");
+            let url = t.get("FirstURL").and_then(|v| v.str()).unwrap_or("");
+            if !text.is_empty() && !url.is_empty() {
+                out.push((text.chars().take(80).collect(), url.to_string(), text.to_string()));
+            }
+            if let Some(sub) = t.get("Topics") {
+                topics(sub, out);
+            }
+        }
+    }
+    let mut res = Vec::new();
+    let abs = j.get("AbstractText").and_then(|v| v.str()).unwrap_or("");
+    if !abs.is_empty() {
+        let heading = j.get("Heading").and_then(|v| v.str()).unwrap_or("DuckDuckGo");
+        let url = j.get("AbstractURL").and_then(|v| v.str()).unwrap_or("");
+        res.push((heading.to_string(), url.to_string(), abs.to_string()));
+    }
+    if let Some(rt) = j.get("RelatedTopics") {
+        topics(rt, &mut res);
+    }
+    res.truncate(8);
+    Ok(res)
+}
+
+/// API publica de busqueda de Wikipedia (idioma: CARDINAL_WIKI_LANG, por defecto en y es).
+fn search_wiki(q: &str) -> Result<Vec<(String, String, String)>, String> {
+    let langs = std::env::var("CARDINAL_WIKI_LANG").unwrap_or_else(|_| "en,es".into());
+    let mut res = Vec::new();
+    for lang in langs.split(',').map(str::trim).filter(|l| !l.is_empty()) {
+        let url = format!("https://{lang}.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch={}", url_encode(q));
+        let Ok(body) = curl_h(&url, &[], 12) else { continue };
+        let Ok(j) = Json::parse(&body) else { continue };
+        for r in j.get("query").and_then(|v| v.get("search")).and_then(|v| v.arr()).unwrap_or(&[]) {
+            let t = r.get("title").and_then(|v| v.str()).unwrap_or("").to_string();
+            let sn = r.get("snippet").and_then(|v| v.str()).map(html_to_text).unwrap_or_default();
+            res.push((t.clone(), format!("https://{lang}.wikipedia.org/wiki/{}", url_encode(&t.replace(' ', "_"))), sn));
+        }
+    }
+    Ok(res)
 }
 
 /// SearXNG propio (CARDINAL_SEARXNG=https://mi-instancia) con salida JSON.
@@ -833,53 +1063,6 @@ fn search_brave(key: &str, q: &str) -> Result<Vec<(String, String, String)>, Str
         .collect())
 }
 
-/// Pagina HTML de DuckDuckGo; si responde con su verificacion anti-bots se descarta.
-fn search_ddg(q: &str) -> Result<Vec<(String, String, String)>, String> {
-    let html = curl(&format!("https://html.duckduckgo.com/html/?q={}", url_encode(q)), 15)?;
-    let mut res = Vec::new();
-    for part in html.split("class=\"result__a\"").skip(1) {
-        let Some(h) = part.find("href=\"") else { continue };
-        let href = &part[h + 6..];
-        let href = decode_entities(&href[..href.find('"').unwrap_or(0)]);
-        let url = match href.find("uddg=") {
-            Some(p) => url_decode(href[p + 5..].split('&').next().unwrap_or("")),
-            None => href.clone(),
-        };
-        if url.contains("duckduckgo.com/y.js") || url.is_empty() {
-            continue; // anuncios
-        }
-        let title = part.find('>').map(|p| &part[p + 1..]).and_then(|t| t.find("</a>").map(|e| &t[..e])).unwrap_or("");
-        let snippet = part
-            .find("class=\"result__snippet\"")
-            .and_then(|p| part[p..].find('>').map(|q| &part[p + q + 1..]))
-            .and_then(|t| t.find("</a>").map(|e| &t[..e]))
-            .map(html_to_text)
-            .unwrap_or_default();
-        res.push((html_to_text(title), url, snippet));
-        if res.len() == 8 {
-            break;
-        }
-    }
-    Ok(res)
-}
-
-/// API publica de busqueda de Wikipedia (idioma: CARDINAL_WIKI_LANG, por defecto en y es).
-fn search_wiki(q: &str) -> Result<Vec<(String, String, String)>, String> {
-    let langs = std::env::var("CARDINAL_WIKI_LANG").unwrap_or_else(|_| "en,es".into());
-    let mut res = Vec::new();
-    for lang in langs.split(',').map(str::trim).filter(|l| !l.is_empty()) {
-        let url = format!("https://{lang}.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=4&srsearch={}", url_encode(q));
-        let Ok(body) = curl_h(&url, &[], 12) else { continue };
-        let Ok(j) = Json::parse(&body) else { continue };
-        for r in j.get("query").and_then(|v| v.get("search")).and_then(|v| v.arr()).unwrap_or(&[]) {
-            let t = r.get("title").and_then(|v| v.str()).unwrap_or("").to_string();
-            let sn = r.get("snippet").and_then(|v| v.str()).map(html_to_text).unwrap_or_default();
-            res.push((t.clone(), format!("https://{lang}.wikipedia.org/wiki/{}", url_encode(&t.replace(' ', "_")).replace('+', "_")), sn));
-        }
-    }
-    Ok(res)
-}
-
 fn web_search(q: &str) -> Result<String, String> {
     if q.trim().is_empty() {
         return Err("falta \"query\"".into());
@@ -892,8 +1075,16 @@ fn web_search(q: &str) -> Result<String, String> {
     if let Ok(k) = std::env::var("BRAVE_API_KEY") {
         tries.push(("brave", Box::new(move || search_brave(&k, q))));
     }
-    tries.push(("duckduckgo", Box::new(|| search_ddg(q))));
-    tries.push(("wikipedia", Box::new(|| search_wiki(q))));
+    // CARDINAL_SEARCH permite forzar un motor: bing (por defecto), ddg, wiki.
+    let forced = std::env::var("CARDINAL_SEARCH").unwrap_or_default().to_ascii_lowercase();
+    let order: &[(&str, fn(&str) -> Result<Vec<(String, String, String)>, String>)] = match forced.as_str() {
+        "ddg" | "duckduckgo" => &[("duckduckgo", search_ddg), ("bing", search_bing), ("wikipedia", search_wiki)],
+        "wiki" | "wikipedia" => &[("wikipedia", search_wiki), ("bing", search_bing), ("duckduckgo", search_ddg)],
+        _ => &[("bing", search_bing), ("duckduckgo", search_ddg), ("ddg-api", search_ddg_api), ("wikipedia", search_wiki)],
+    };
+    for (name, f) in order {
+        tries.push((name, Box::new(move || f(q))));
+    }
     for (name, f) in &tries {
         match f() {
             Ok(v) if !v.is_empty() => {
@@ -911,13 +1102,16 @@ fn fetch_url(url: &str) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("la URL debe empezar por http:// o https://".into());
     }
-    let body = curl(url, 20)?;
+    let (status, body) = curl_status(url, &[], 20)?;
+    if body.trim().is_empty() {
+        return Err(format!("la pagina no devolvio contenido (HTTP {status})"));
+    }
     let t = if body.contains("<html") || body.contains("<HTML") || body.contains("<body") || body.contains("<div") {
         html_to_text(&body)
     } else {
         body
     };
-    Ok(truncate(&t, MAX_TOOL_OUT))
+    Ok(truncate(&format!("HTTP {status}\n{t}"), MAX_TOOL_OUT))
 }
 
 /// Peticion HTTP completa (metodo + headers + body) para testear el servicio web.
@@ -951,6 +1145,9 @@ fn http_request(method: &str, url: &str, headers: &str, body: &str) -> Result<St
         }
     }
     let (code, out) = run_capture(c, Duration::from_secs(60), MAX_TOOL_OUT)?;
+    if code != 0 {
+        return Err(format!("curl fallo ({code}): {}", out.trim()));
+    }
     let mut b = String::new();
     for p in out.split('\n') {
         b.push_str(p);
@@ -1348,6 +1545,45 @@ fn describe(c: &Call) -> String {
 
 // ------------------------------------------------------------------ bucle
 
+/// Resultado de comprobar una llamada contra el guardian de bucles.
+#[derive(Debug, PartialEq)]
+enum Repeat {
+    /// La llamada es distinta de la anterior: se ejecuta.
+    Fresh,
+    /// Es la misma llamada consecutiva: no se vuelve a ejecutar, se reutiliza el resultado.
+    Retry,
+    /// Demasiadas repeticiones seguidas: se bloquean las herramientas y se pide una respuesta final.
+    Stop,
+}
+
+/// Detecta llamadas identicas consecutivas sin cortar el turno a la primera.
+/// Tras tres repeticiones bloquea la herramienta y deja al modelo responder sin ella.
+struct LoopGuard {
+    key: Option<String>,
+    consecutive: usize,
+}
+
+impl LoopGuard {
+    fn new() -> Self {
+        Self { key: None, consecutive: 0 }
+    }
+
+    fn check(&mut self, key: &str) -> Repeat {
+        if self.key.as_deref() == Some(key) {
+            self.consecutive += 1;
+            if self.consecutive >= 3 {
+                Repeat::Stop
+            } else {
+                Repeat::Retry
+            }
+        } else {
+            self.key = Some(key.to_string());
+            self.consecutive = 0;
+            Repeat::Fresh
+        }
+    }
+}
+
 /// Decide si una respuesta sin llamada a herramienta debe continuar el turno.
 /// Devuelve el motivo (para mostrarlo) o None si la respuesta es final.
 fn needs_continue(reply: &str, goal: bool, tools_used: usize) -> Option<&'static str> {
@@ -1633,9 +1869,11 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
         let mut turn_tok = 0usize;
         let mut turn_tools = 0usize;
         let steps = o.max_steps.max(1);
-        // guarda la ultima llamada a herramienta para detectar bucles
-        let mut last_tool: Option<String> = None;
-        let mut repeats = 0usize;
+        // guarda la ultima llamada ejecutada (clave y salida) para detectar bucles
+        let mut guard = LoopGuard::new();
+        let mut last_result: Option<(String, String)> = None;
+        // tras detectar un bucle se deja al modelo dar una respuesta final sin herramientas
+        let mut no_tools = false;
         // veces que se ha empujado al modelo a seguir en este turno
         let mut nudges = 0usize;
         let max_nudges = if goal.is_some() { steps } else { 2 };
@@ -1657,9 +1895,9 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 let _ = so.write_all(b"\x1b[0m");
                 let _ = so.flush();
             }
-            let call = parse_call(&reply);
+            let call = if no_tools { None } else { parse_call(&reply) };
             // guardar el turno del asistente con la llamada bien cerrada
-            let mut stored = reply.trim_end().to_string();
+            let mut stored = if no_tools { strip_tool_call(&reply) } else { reply.trim_end().to_string() };
             if call.is_some() {
                 match style {
                     Style::Hermes | Style::Xml => {
@@ -1690,7 +1928,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 println!();
                 // el modelo anuncio una accion (o pidio permiso) sin llamar a ninguna herramienta,
                 // o hay un objetivo sin terminar: se le empuja a seguir en lugar de acabar el turno
-                if nudges < max_nudges && step + 1 < steps {
+                if !no_tools && nudges < max_nudges && step + 1 < steps {
                     if let Some(why) = needs_continue(&reply, goal.is_some(), turn_tools) {
                         nudges += 1;
                         eprintln!("\x1b[2m(continuando: {why})\x1b[0m");
@@ -1716,24 +1954,37 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 break;
             };
             // bucle: si la misma herramienta con los mismos argumentos se repite
-            // consecutivamente, el turno se detiene para no entrar en un bucle.
+            // consecutivamente no se vuelve a ejecutar; se reutiliza el resultado y se
+            // avisa al modelo. Tras varias repeticiones se bloquea y se pide una respuesta final.
             let key = format!("{}|{}", c.name, c.args.dump());
-            if last_tool.as_ref() == Some(&key) {
-                repeats += 1;
-                if repeats >= 2 {
-                    eprintln!("\x1b[33m(bucle detectado: la herramienta {} se repite igual; deteniendo el turno)\x1b[0m", c.name);
-                    break;
+            match guard.check(&key) {
+                Repeat::Fresh => {}
+                Repeat::Retry => {
+                    let prev = last_result.as_ref().filter(|(k, _)| *k == key).map(|(_, o)| o.as_str()).unwrap_or("(sin resultado previo)");
+                    eprintln!("\x1b[2m(llamada repetida a {}: no se ejecuta otra vez; se reutiliza el resultado)\x1b[0m", c.name);
+                    let out = if guard.consecutive <= 1 {
+                        format!("This exact call was already executed and its result is below. Do not repeat it: use this result and do the NEXT step (read another file, edit/write it, check it), or give the final answer.\n\n{prev}")
+                    } else {
+                        format!("BLOCKED: this exact call has already run 3 times and will not run again. Choose a different action now, or answer the user with what you know.\n\n{prev}")
+                    };
+                    history.push(match style {
+                        Style::Hermes | Style::Xml => Message { role: "user".into(), content: format!("<tool_response>\n{out}\n</tool_response>") },
+                        Style::Ifm => Message { role: "tool".into(), content: out },
+                    });
+                    continue;
                 }
-                eprintln!("\x1b[2m(llamada repetida a {}: se pide al modelo que avance)\x1b[0m", c.name);
-                let out = "ERROR: you just ran exactly this same call and its result is above. Do not repeat it. Use that result and continue with the NEXT step (for example read another file, edit/write the file, or check it), or give the final answer if the task is done.".to_string();
-                history.push(match style {
-                    Style::Hermes | Style::Xml => Message { role: "user".into(), content: format!("<tool_response>\n{out}\n</tool_response>") },
-                    Style::Ifm => Message { role: "tool".into(), content: out },
-                });
-                continue;
+                Repeat::Stop => {
+                    eprintln!(
+                        "\x1b[33m(bucle: el modelo repitio la misma llamada 4 veces seguidas; se bloquea y se le pide una respuesta final)\x1b[0m"
+                    );
+                    history.push(Message {
+                        role: "user".into(),
+                        content: "STOP: you repeated the exact same tool call too many times and it is now blocked. Do not call any tool again. Answer the user now with what you already know, or explain clearly what is blocking you and what you need.".into(),
+                    });
+                    no_tools = true;
+                    continue;
+                }
             }
-            repeats = 0;
-            last_tool = Some(key);
             eprintln!("\n\x1b[1;35m⚙ {}\x1b[0m", describe(&c));
             turn_tools += 1;
             let name = c.name.clone();
@@ -1742,6 +1993,7 @@ pub fn run(engine: &mut Engine, sampler: &SamplerCfg, stops: &[String], o: &mut 
                 i.tool_start = Some(Instant::now());
             });
             let out = exec_tool(&c, o.auto);
+            last_result = Some((key, out.clone()));
             set_info(&|i| i.tool.clear());
             if crate::tui::INTERRUPT.swap(false, Relaxed) {
                 eprintln!("\x1b[33m(detenido)\x1b[0m");
@@ -1878,5 +2130,77 @@ mod tests {
         assert_eq!(parse_amount("1m"), Some(1_000_000));
         assert_eq!(parse_amount("0"), None);
         assert_eq!(parse_amount("mucho"), None);
+    }
+
+    #[test]
+    fn b64url() {
+        assert_eq!(b64url_decode("aHR0cHM6Ly9vd2FzcC5vcmc").as_deref(), Some("https://owasp.org"));
+        assert_eq!(b64url_decode("aHR0cHM6Ly9vd2FzcC5vcmcvcHJvamVjdHMvanVpY2Utc2hvcA").as_deref(), Some("https://owasp.org/projects/juice-shop"));
+        assert!(b64url_decode("").is_some());
+        assert!(b64url_decode("!!").is_none());
+    }
+
+    #[test]
+    fn bing_results() {
+        let html = r#"<ol id="b_results">
+<li class="b_algo" data-id><h2><a href="https://www.bing.com/ck/a?!&amp;&amp;u=a1aHR0cHM6Ly9vd2FzcC5vcmcvcHJvamVjdHMvanVpY2Utc2hvcA&amp;ntb=1">OWASP Juice Shop</a></h2><div class="b_caption"><p>Insecure web application for security training.</p></div></li>
+<li class="b_algo"><h2><a href="https://github.com/juice-shop/juice-shop">GitHub</a></h2><p>Probably the most modern insecure app.</p></li>
+</ol>"#;
+        let v = parse_bing(html);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].1, "https://owasp.org/projects/juice-shop");
+        assert_eq!(v[0].0, "OWASP Juice Shop");
+        assert!(v[0].2.contains("Insecure web application"));
+        assert_eq!(v[1].1, "https://github.com/juice-shop/juice-shop");
+    }
+
+    #[test]
+    fn ddg_results() {
+        let html = r##"<div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fowasp.org%2Fprojects%2Fjuice-shop&amp;rut=abc">OWASP Juice Shop</a><a class="result__snippet" href="#">An insecure web application.</a></div>"##;
+        let v = parse_ddg(html);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].1, "https://owasp.org/projects/juice-shop");
+        assert_eq!(v[0].0, "OWASP Juice Shop");
+        assert!(v[0].2.contains("insecure web application"));
+    }
+
+    #[test]
+    fn loop_guard() {
+        let mut g = LoopGuard::new();
+        assert_eq!(g.check("a"), Repeat::Fresh);
+        assert_eq!(g.check("a"), Repeat::Retry);
+        assert_eq!(g.check("a"), Repeat::Retry);
+        assert_eq!(g.check("a"), Repeat::Stop);
+        // una llamada distinta reinicia el contador
+        assert_eq!(g.check("b"), Repeat::Fresh);
+        assert_eq!(g.check("b"), Repeat::Retry);
+        assert_eq!(g.check("a"), Repeat::Fresh);
+    }
+
+    #[test]
+    fn strip_calls() {
+        let t = strip_tool_call("Voy a leer.\n<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>");
+        assert_eq!(t, "Voy a leer.");
+        assert_eq!(strip_tool_call("Hecho <tool_call>{\"name\":\"x\"}"), "Hecho");
+    }
+
+    /// Prueba real de red: `cargo test live_search -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_search() {
+        let r = web_search("OWASP Juice Shop").unwrap();
+        println!("{r}");
+        assert!(r.contains("http"), "{r}");
+        assert!(!r.contains("Más información"), "{r}");
+    }
+
+    /// Prueba real de red: `cargo test live_fetch -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_fetch() {
+        let r = fetch_url("https://example.com/").unwrap();
+        println!("{r}");
+        assert!(r.starts_with("HTTP 200"), "{r}");
+        assert!(r.len() > 40, "{r}");
     }
 }

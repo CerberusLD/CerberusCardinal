@@ -66,7 +66,7 @@ modelo y el dispositivo. Ctrl+C detiene la respuesta en curso; en el prompt, sal
 
 | herramienta | qué hace |
 |---|---|
-| `web_search` | busca en internet (DuckDuckGo; si no responde, la API de Wikipedia; opcional: tu SearXNG con `CARDINAL_SEARXNG=https://…` o la API de Brave con `BRAVE_API_KEY`) |
+| `web_search` | busca en internet (Bing por defecto; si falla, DuckDuckGo, la API instantánea de DuckDuckGo y la API de Wikipedia; opcional: tu SearXNG con `CARDINAL_SEARXNG=https://…` o la API de Brave con `BRAVE_API_KEY`; `CARDINAL_SEARCH=bing|ddg|wiki` fuerza el motor) |
 | `fetch_url` | descarga una página y la convierte en texto |
 | `read_file` / `list_dir` | lee archivos y carpetas |
 | `write_file` | crea o sobrescribe archivos (pide confirmación) |
