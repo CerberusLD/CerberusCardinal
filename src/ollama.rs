@@ -155,6 +155,19 @@ pub fn list() -> Vec<(String, u64)> {
     out
 }
 
+/// Parametros de muestreo por defecto de un modelo: los de su Modelfile de Ollama
+/// si los tiene, o los valores generales de Cardinal.
+pub fn default_sampler(name: &str) -> crate::sampler::SamplerCfg {
+    let mut s = crate::sampler::SamplerCfg::default();
+    let mut stop = Vec::new();
+    if let Ok(r) = resolve(name) {
+        if let Some(p) = &r.params {
+            apply_params(p, &mut s, &mut stop);
+        }
+    }
+    s
+}
+
 /// Aplica los parametros por defecto del Modelfile de Ollama al muestreador.
 pub fn apply_params(p: &Json, s: &mut crate::sampler::SamplerCfg, stops: &mut Vec<String>) {
     if let Some(v) = p.get("temperature").and_then(|v| v.num()) {
@@ -183,6 +196,18 @@ pub fn apply_params(p: &Json, s: &mut crate::sampler::SamplerCfg, stops: &mut Ve
     }
     if let Some(v) = p.get("seed").and_then(|v| v.num()) {
         s.seed = v as u64;
+    }
+    if let Some(v) = p.get("mirostat").and_then(|v| v.num()) {
+        s.mirostat = v.clamp(0.0, 2.0) as u8;
+    }
+    if let Some(v) = p.get("mirostat_tau").and_then(|v| v.num()) {
+        s.mirostat_tau = v as f32;
+    }
+    if let Some(v) = p.get("mirostat_eta").and_then(|v| v.num()) {
+        s.mirostat_eta = v as f32;
+    }
+    if let Some(v) = p.get("mirostat_m").and_then(|v| v.num()) {
+        s.mirostat_m = v as usize;
     }
     if let Some(a) = p.get("stop").and_then(|v| v.arr()) {
         for x in a {

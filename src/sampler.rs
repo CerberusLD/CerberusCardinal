@@ -1,6 +1,6 @@
 //! Muestreo: penalizaciones, temperatura, top-k, top-p, min-p.
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SamplerCfg {
     pub temperature: f32,
     pub top_k: usize,
@@ -11,6 +11,11 @@ pub struct SamplerCfg {
     pub frequency_penalty: f32,
     pub repeat_last_n: usize,
     pub seed: u64,
+    /// 0 = desactivado, 1 = Mirostat v1, 2 = Mirostat v2.
+    pub mirostat: u8,
+    pub mirostat_tau: f32,
+    pub mirostat_eta: f32,
+    pub mirostat_m: usize,
 }
 
 impl Default for SamplerCfg {
@@ -25,6 +30,10 @@ impl Default for SamplerCfg {
             frequency_penalty: 0.0,
             repeat_last_n: 64,
             seed: 0,
+            mirostat: 0,
+            mirostat_tau: 5.0,
+            mirostat_eta: 0.1,
+            mirostat_m: 100,
         }
     }
 }
@@ -33,6 +42,8 @@ pub struct Sampler {
     pub cfg: SamplerCfg,
     rng: u64,
     cand: Vec<(f32, u32)>,
+    /// Estado de Mirostat: estimacion de la sorpresa media (se actualiza por token).
+    mu: f32,
 }
 
 impl Sampler {
@@ -42,7 +53,8 @@ impl Sampler {
         } else {
             cfg.seed
         };
-        Sampler { cfg, rng: seed | 1, cand: Vec::new() }
+        let mu = 2.0 * cfg.mirostat_tau;
+        Sampler { cfg, rng: seed | 1, cand: Vec::new(), mu }
     }
 
     fn rand(&mut self) -> f32 {
@@ -74,6 +86,9 @@ impl Sampler {
         }
         if c.temperature <= 0.0 {
             return argmax(logits);
+        }
+        if c.mirostat != 0 {
+            return self.sample_mirostat(logits, &c);
         }
         // top-k por seleccion parcial (O(n))
         let k = if c.top_k == 0 { logits.len() } else { c.top_k.min(logits.len()) };
@@ -122,6 +137,81 @@ impl Sampler {
         }
         self.cand.last().map(|x| x.1).unwrap_or(0)
     }
+
+    /// Mirostat v1/v2 (Basu et al.). Usa la sorpresa observada de cada token para
+    /// mantener la perplejidad cerca de `mirostat_tau`.
+    fn sample_mirostat(&mut self, logits: &mut [f32], c: &SamplerCfg) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
+        let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let temp = c.temperature.max(1e-6);
+        self.cand.clear();
+        let mut sum = 0f32;
+        for (i, &l) in logits.iter().enumerate() {
+            let p = ((l - mx) / temp).exp();
+            sum += p;
+            self.cand.push((p, i as u32));
+        }
+        if !sum.is_finite() || sum <= 0.0 {
+            return argmax(logits);
+        }
+        for x in self.cand.iter_mut() {
+            x.0 /= sum;
+        }
+        self.cand.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        if c.mirostat == 1 {
+            // v1: estima s_hat con los m tokens mas probables y calcula k.
+            let m = c.mirostat_m.max(2).min(self.cand.len());
+            let (mut sum_ti_bi, mut sum_ti_sq) = (0f32, 0f32);
+            for i in 0..m.saturating_sub(1) {
+                let (p0, p1) = (self.cand[i].0, self.cand[i + 1].0);
+                if p0 <= 0.0 || p1 <= 0.0 {
+                    break;
+                }
+                let t_i = (((i + 2) as f32) / ((i + 1) as f32)).ln();
+                let b_i = (p0 / p1).ln();
+                sum_ti_bi += t_i * b_i;
+                sum_ti_sq += t_i * t_i;
+            }
+            let s_hat = if sum_ti_sq > 0.0 { sum_ti_bi / sum_ti_sq } else { 1.0 };
+            let epsilon_hat = s_hat - 1.0;
+            let n_vocab = logits.len().max(2) as f32;
+            let k = if s_hat > 0.0 && epsilon_hat > 0.0 {
+                let denom = 1.0 - n_vocab.powf(-epsilon_hat);
+                let k = (epsilon_hat * 2f32.powf(self.mu) / denom).powf(1.0 / s_hat);
+                if k.is_finite() { (k as usize).max(1) } else { self.cand.len() }
+            } else {
+                self.cand.len()
+            };
+            self.cand.truncate(k.min(self.cand.len()));
+        } else {
+            // v2: descarta los tokens cuya sorpresa (-log2 p) supera mu.
+            let keep = self
+                .cand
+                .iter()
+                .take_while(|(p, _)| *p > 0.0 && -p.log2() <= self.mu)
+                .count()
+                .max(1);
+            self.cand.truncate(keep);
+        }
+
+        let total: f32 = self.cand.iter().map(|x| x.0).sum();
+        let mut r = self.rand() * total;
+        let mut chosen = self.cand[0];
+        for x in &self.cand {
+            r -= x.0;
+            if r <= 0.0 {
+                chosen = *x;
+                break;
+            }
+        }
+        let p = if total > 0.0 { chosen.0 / total } else { 1.0 };
+        let surprise = -p.log2();
+        self.mu -= c.mirostat_eta * (surprise - c.mirostat_tau);
+        chosen.1
+    }
 }
 
 pub fn argmax(v: &[f32]) -> u32 {
@@ -134,4 +224,39 @@ pub fn argmax(v: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peaked_logits() -> Vec<f32> {
+        let mut v = vec![0.0f32; 16];
+        v[3] = 4.0;
+        v[7] = 2.0;
+        v
+    }
+
+    #[test]
+    fn mirostat_v1_and_v2_return_valid_tokens() {
+        for mode in [1u8, 2] {
+            let cfg = SamplerCfg { temperature: 1.0, mirostat: mode, seed: 7, ..Default::default() };
+            let mut s = Sampler::new(cfg);
+            for _ in 0..64 {
+                let mut logits = peaked_logits();
+                let t = s.sample(&mut logits, &[]);
+                assert!((t as usize) < logits.len());
+            }
+            assert!(s.mu.is_finite());
+        }
+    }
+
+    #[test]
+    fn mirostat_off_keeps_normal_sampling() {
+        let cfg = SamplerCfg { temperature: 1.0, mirostat: 0, seed: 7, ..Default::default() };
+        let mut s = Sampler::new(cfg);
+        let mut logits = peaked_logits();
+        let t = s.sample(&mut logits, &[]);
+        assert!((t as usize) < logits.len());
+    }
 }

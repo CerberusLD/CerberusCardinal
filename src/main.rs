@@ -52,15 +52,17 @@ USO:
   cardinal info  <modelo>                  metadatos y tensores del modelo
   cardinal list                            modelos disponibles (carpeta de Cardinal y de Ollama)
   cardinal pull  <modelo>                  descargar: qwen3:4b | hf.co/usuario/repo:Q4_K_M | URL .gguf
+  cardinal config <modelo> [opciones]      ver o guardar la configuracion de ese modelo (contexto, tokens, muestreo)
   cardinal update                          buscar y compilar la ultima version de GitHub
 
 <modelo> puede ser una ruta .gguf o un nombre de Ollama (p.ej. qwen3:1.7b-q4_K_M).
 
 OPCIONES:
   -t, --threads N       hilos (por defecto: nucleos fisicos = {})
-  -c, --ctx N           tamano de contexto (por defecto 4096)
-  -n, --max-tokens N    maximo de tokens a generar (0 = sin limite)
-  --temp F  --top-k N  --top-p F  --min-p F  --repeat-penalty F  --seed N
+  -c, --ctx N           tamano de contexto (por defecto 4096); alias --num-ctx
+  -n, --max-tokens N    maximo de tokens a generar (0 = sin limite); alias --num-predict
+  --temp F  --top-k N  --top-p F  --min-p F  --repeat-penalty F  --repeat-last-n N  --seed N
+  --mirostat N          Mirostat: 0 desactivado, 1 v1, 2 v2 (con --mirostat-tau, --mirostat-eta, --mirostat-m)
   -s, --system TEXTO    mensaje de sistema
   --no-think            desactiva el razonamiento <think> (Qwen3)
   --raw                 con -p: no aplicar plantilla de chat
@@ -72,6 +74,7 @@ OPCIONES:
   --prefault            carga todas las paginas del modelo antes de empezar
   --host H --port P     direccion del servidor (127.0.0.1:11435)
   -w, --workdir DIR     agente: carpeta de trabajo (por defecto la de los ajustes o la actual)
+  --max-steps N         agente: pasos maximos de herramientas por turno
   --auto                agente: escribir archivos y ejecutar comandos sin pedir confirmacion
   CARDINAL_MAX_STEPS    maximo de pasos de herramientas por turno del agente (por defecto 40)
   CARDINAL_CMD_TIMEOUT  timeout en segundos de cada comando del agente (por defecto 120)
@@ -94,6 +97,7 @@ struct Args {
     workdir: Option<String>,
     auto: bool,
     max_tokens: Option<usize>,
+    max_steps: Option<usize>,
     sampler: SamplerCfg,
     sampler_set: Vec<&'static str>,
     system: Option<String>,
@@ -125,6 +129,7 @@ fn parse_args() -> Result<Args, String> {
         workdir: None,
         auto: false,
         max_tokens: None,
+        max_steps: None,
         sampler: SamplerCfg::default(),
         sampler_set: Vec::new(),
         system: None,
@@ -159,13 +164,14 @@ fn parse_args() -> Result<Args, String> {
             "-p" | "--prompt" => a.prompt = Some(val()?),
             "-w" | "--workdir" => a.workdir = Some(val()?),
             "-t" | "--threads" => a.threads = num!(usize),
-            "-c" | "--ctx" => {
+            "-c" | "--ctx" | "--num-ctx" => {
                 a.ctx = num!(usize);
                 a.ctx_set = true
             }
             "--auto" | "--yes" => a.auto = true,
-            "-n" | "--max-tokens" => a.max_tokens = Some(num!(usize)),
-            "--temp" => {
+            "-n" | "--max-tokens" | "--num-predict" => a.max_tokens = Some(num!(usize)),
+            "--max-steps" => a.max_steps = Some(num!(usize)),
+            "--temp" | "--temperature" => {
                 a.sampler.temperature = num!(f32);
                 a.sampler_set.push("temperature")
             }
@@ -184,6 +190,34 @@ fn parse_args() -> Result<Args, String> {
             "--repeat-penalty" => {
                 a.sampler.repeat_penalty = num!(f32);
                 a.sampler_set.push("repeat_penalty")
+            }
+            "--repeat-last-n" => {
+                a.sampler.repeat_last_n = num!(usize);
+                a.sampler_set.push("repeat_last_n")
+            }
+            "--presence-penalty" => {
+                a.sampler.presence_penalty = num!(f32);
+                a.sampler_set.push("presence_penalty")
+            }
+            "--frequency-penalty" => {
+                a.sampler.frequency_penalty = num!(f32);
+                a.sampler_set.push("frequency_penalty")
+            }
+            "--mirostat" => {
+                a.sampler.mirostat = num!(u8);
+                a.sampler_set.push("mirostat")
+            }
+            "--mirostat-tau" => {
+                a.sampler.mirostat_tau = num!(f32);
+                a.sampler_set.push("mirostat_tau")
+            }
+            "--mirostat-eta" => {
+                a.sampler.mirostat_eta = num!(f32);
+                a.sampler_set.push("mirostat_eta")
+            }
+            "--mirostat-m" => {
+                a.sampler.mirostat_m = num!(usize);
+                a.sampler_set.push("mirostat_m")
             }
             "--seed" => {
                 a.sampler.seed = num!(u64);
@@ -238,6 +272,7 @@ fn main() {
     let cmd = a.cmd.clone();
     let r = match cmd.as_str() {
         "list" | "ls" => cmd_list(),
+        "config" | "configurar" => cmd_config(&a),
         "" => match menu::run() {
             menu::Choice::Agent(m) => {
                 let mut a = a;
@@ -441,8 +476,20 @@ struct Loaded {
     system: Option<String>,
 }
 
+/// Configuracion guardada para el modelo de la linea de comandos (si la hay).
+fn saved_model_cfg(a: &Args) -> Option<config::AgentCfg> {
+    let name = a.model.as_deref()?;
+    config::Config::load().agent_cfg(name)
+}
+
 fn load(a: &Args) -> Result<Loaded, String> {
-    load_with(a, a.ctx)
+    // Sin -c se usa el contexto guardado del modelo; si no hay, el de la linea de comandos.
+    let ctx = if a.ctx_set {
+        a.ctx
+    } else {
+        saved_model_cfg(a).map(|c| c.ctx).filter(|&n| n > 0).unwrap_or(a.ctx)
+    };
+    load_with(a, ctx)
 }
 
 fn load_with(a: &Args, ctx: usize) -> Result<Loaded, String> {
@@ -450,11 +497,15 @@ fn load_with(a: &Args, ctx: usize) -> Result<Loaded, String> {
     let r = ollama::resolve(name)?;
     let opts = EngineOpts { threads: a.threads, ctx, mlock: a.mlock, prefault: a.prefault, verbose: !a.quiet, spec_draft: a.draft, gpu: a.gpu, gpu_frac: a.gpu_frac };
     let engine = Engine::load(&r.path, &r.name, &opts)?;
-    // Parametros del Modelfile de Ollama y luego los de la linea de comandos.
+    // Precedencia: valores por defecto -> Modelfile de Ollama -> configuracion guardada
+    // del modelo -> opciones de la linea de comandos.
     let mut sampler = SamplerCfg::default();
     let mut stop = Vec::new();
     if let Some(p) = &r.params {
         ollama::apply_params(p, &mut sampler, &mut stop);
+    }
+    if let Some(s) = saved_model_cfg(a).and_then(|c| c.sampler) {
+        sampler = s;
     }
     for k in &a.sampler_set {
         match *k {
@@ -463,12 +514,24 @@ fn load_with(a: &Args, ctx: usize) -> Result<Loaded, String> {
             "top_p" => sampler.top_p = a.sampler.top_p,
             "min_p" => sampler.min_p = a.sampler.min_p,
             "repeat_penalty" => sampler.repeat_penalty = a.sampler.repeat_penalty,
+            "repeat_last_n" => sampler.repeat_last_n = a.sampler.repeat_last_n,
+            "presence_penalty" => sampler.presence_penalty = a.sampler.presence_penalty,
+            "frequency_penalty" => sampler.frequency_penalty = a.sampler.frequency_penalty,
             "seed" => sampler.seed = a.sampler.seed,
+            "mirostat" => sampler.mirostat = a.sampler.mirostat,
+            "mirostat_tau" => sampler.mirostat_tau = a.sampler.mirostat_tau,
+            "mirostat_eta" => sampler.mirostat_eta = a.sampler.mirostat_eta,
+            "mirostat_m" => sampler.mirostat_m = a.sampler.mirostat_m,
             _ => {}
         }
     }
     let system = a.system.clone().or(r.system);
     Ok(Loaded { engine, sampler, stop, system })
+}
+
+/// Maximo de tokens por respuesta: -n de la linea de comandos o el guardado del modelo.
+fn eff_max_tokens(a: &Args) -> usize {
+    a.max_tokens.or_else(|| saved_model_cfg(a).map(|c| c.max_tokens)).unwrap_or(0)
 }
 
 fn print_stats(st: &engine::GenStats) {
@@ -489,7 +552,7 @@ fn print_stats(st: &engine::GenStats) {
 fn cmd_run(a: &Args) -> Result<(), String> {
     let mut l = load(a)?;
     let think = if a.no_think { Some(false) } else { None };
-    let max = a.max_tokens.unwrap_or(0);
+    let max = eff_max_tokens(a);
     let stdout = std::io::stdout();
     if let Some(p) = &a.prompt {
         let text = if a.raw {
@@ -576,24 +639,113 @@ fn config_model_path() -> std::path::PathBuf {
     base.join("cardinal").join("model")
 }
 
+/// Muestra o guarda la configuracion de un modelo: contexto, pasos, max tokens y
+/// parametros de muestreo (temperatura, top_p, top_k, penalizaciones, mirostat).
+fn cmd_config(a: &Args) -> Result<(), String> {
+    let name = a
+        .model
+        .clone()
+        .or_else(|| std::fs::read_to_string(config_model_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .ok_or("falta el modelo: cardinal config <modelo> [opciones]")?;
+    let mut conf = config::Config::load();
+    let rec = agent::recommended(&name);
+    let mut cfg = conf.agent_cfg(&name).unwrap_or(config::AgentCfg {
+        ctx: rec.ctx,
+        max_steps: rec.max_steps,
+        max_tokens: 0,
+        sampler: None,
+    });
+    // Base del muestreo: la guardada, o el Modelfile de Ollama / valores por defecto.
+    let mut s = cfg.sampler.clone().unwrap_or_else(|| ollama::default_sampler(&name));
+    let mut changed = false;
+    if a.ctx_set {
+        cfg.ctx = a.ctx;
+        changed = true;
+    }
+    if let Some(n) = a.max_tokens {
+        cfg.max_tokens = n;
+        changed = true;
+    }
+    if let Some(n) = a.max_steps {
+        cfg.max_steps = n;
+        changed = true;
+    }
+    let sampler_changed = !a.sampler_set.is_empty();
+    for k in &a.sampler_set {
+        match *k {
+            "temperature" => s.temperature = a.sampler.temperature,
+            "top_k" => s.top_k = a.sampler.top_k,
+            "top_p" => s.top_p = a.sampler.top_p,
+            "min_p" => s.min_p = a.sampler.min_p,
+            "repeat_penalty" => s.repeat_penalty = a.sampler.repeat_penalty,
+            "repeat_last_n" => s.repeat_last_n = a.sampler.repeat_last_n,
+            "presence_penalty" => s.presence_penalty = a.sampler.presence_penalty,
+            "frequency_penalty" => s.frequency_penalty = a.sampler.frequency_penalty,
+            "seed" => s.seed = a.sampler.seed,
+            "mirostat" => s.mirostat = a.sampler.mirostat.min(2),
+            "mirostat_tau" => s.mirostat_tau = a.sampler.mirostat_tau,
+            "mirostat_eta" => s.mirostat_eta = a.sampler.mirostat_eta,
+            "mirostat_m" => s.mirostat_m = a.sampler.mirostat_m,
+            _ => {}
+        }
+    }
+    if sampler_changed || cfg.sampler.is_some() {
+        cfg.sampler = Some(s.clone());
+    }
+    if changed || sampler_changed {
+        conf.set_agent_cfg(&name, &cfg)?;
+        println!("Guardado para {name}:");
+    } else {
+        println!("Configuracion de {name}:");
+    }
+    println!("  contexto (num_ctx):          {}", cfg.ctx);
+    println!("  pasos de herramientas:       {}", cfg.max_steps);
+    println!("  max tokens (num_predict):    {} (0 = sin limite)", cfg.max_tokens);
+    println!("  temperature:                 {:.2}", s.temperature);
+    println!("  top_p:                       {:.2}", s.top_p);
+    println!("  top_k:                       {}", s.top_k);
+    println!("  min_p:                       {:.2}", s.min_p);
+    println!("  repeat_penalty:              {:.2}", s.repeat_penalty);
+    println!("  repeat_last_n:               {}", s.repeat_last_n);
+    println!("  presence/frequency penalty:  {:.2} / {:.2}", s.presence_penalty, s.frequency_penalty);
+    println!("  mirostat:                    {} (tau {:.1}, eta {:.2}, m {})", s.mirostat, s.mirostat_tau, s.mirostat_eta, s.mirostat_m);
+    println!("  seed:                        {}", if s.seed == 0 { "aleatoria".to_string() } else { s.seed.to_string() });
+    Ok(())
+}
+
 fn cmd_agent(mut a: Args) -> Result<(), String> {
     update::auto();
     if a.model.is_none() {
         a.model = Some(menu::pick_model("¿Con qué modelo quieres chatear?").ok_or("no se eligio modelo")?);
     }
     let name = a.model.clone().unwrap();
-    // Configuracion inicial: recomendada para el modelo, CLI (-c) y ultima usada.
+    // Configuracion inicial: la guardada del modelo o la recomendada; las opciones de
+    // la linea de comandos (-c, -n, --max-steps) mandan sobre ella.
     let rec = agent::recommended(&name);
-    let mut cfg = config::AgentCfg { ctx: if a.ctx_set { a.ctx } else { rec.ctx }, max_steps: rec.max_steps, max_tokens: a.max_tokens.unwrap_or(0) };
     let mut conf = config::Config::load();
     let saved = conf.agent_cfg(&name);
-    if !a.ctx_set {
-        if let Some(s) = &saved { cfg = s.clone(); }
+    let mut cfg = saved.clone().unwrap_or(config::AgentCfg {
+        ctx: rec.ctx,
+        max_steps: rec.max_steps,
+        max_tokens: 0,
+        sampler: None,
+    });
+    if a.ctx_set {
+        cfg.ctx = a.ctx;
+    }
+    if let Some(n) = a.max_tokens {
+        cfg.max_tokens = n;
+    }
+    if let Some(n) = a.max_steps {
+        cfg.max_steps = n;
     }
     // Antes de iniciar el chat: ajustar la configuracion o cargar la ultima usada
     // (el chat rapido usa directamente la ultima, sin preguntar).
     let cfg = if a.quick {
-        eprintln!("\x1b[2mChat rapido: {name} · contexto {} · {} pasos de herramientas\x1b[0m", cfg.ctx, cfg.max_steps);
+        eprintln!(
+            "\x1b[2mChat rapido: {name} · contexto {} · {} pasos · max {} tok\x1b[0m",
+            cfg.ctx, cfg.max_steps, cfg.max_tokens
+        );
         cfg
     } else {
         agent::pre_chat_cfg(&name, cfg, saved)
@@ -606,6 +758,13 @@ fn cmd_agent(mut a: Args) -> Result<(), String> {
         std::env::set_current_dir(&w).map_err(|e| format!("carpeta de trabajo {}: {e}", w.display()))?;
     }
     let mut l = load_with(&a, cfg.ctx)?;
+    if !a.quiet {
+        let s = &l.sampler;
+        eprintln!(
+            "\x1b[2mMuestreo: temp {:.2} · top_p {:.2} · top_k {} · repeat {:.2} (ultimos {}) · mirostat {} · contexto {} · max {} tok\x1b[0m",
+            s.temperature, s.top_p, s.top_k, s.repeat_penalty, s.repeat_last_n, s.mirostat, cfg.ctx, cfg.max_tokens
+        );
+    }
     let p = config_model_path();
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -631,7 +790,7 @@ fn cmd_serve(a: &Args) -> Result<(), String> {
         // Por defecto sin razonamiento: los clientes API (OpenCode, etc.) esperan
         // respuestas limpias y rapidas. --no-think sigue forzando Some(false).
         think: Some(false),
-        max_tokens: a.max_tokens.unwrap_or(0),
+        max_tokens: eff_max_tokens(a),
     };
     let addr = format!("{}:{}", a.host, a.port);
     menu::register_server(a.model.as_deref().unwrap_or(""), &addr);

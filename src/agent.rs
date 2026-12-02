@@ -56,25 +56,36 @@ pub fn pre_chat_cfg(model: &str, mut cfg: crate::config::AgentCfg, saved: Option
     }
     let mut conf = crate::config::Config::load();
     loop {
+        let s = cfg.sampler.clone().unwrap_or_else(|| crate::ollama::default_sampler(model));
         eprintln!("\n\x1b[1mConfiguracion del modelo para el chat\x1b[0m: \x1b[1m{model}\x1b[0m");
         eprintln!("  \x1b[1;36m1\x1b[0m  Contexto: {} tokens", cfg.ctx);
         eprintln!("  \x1b[1;36m2\x1b[0m  Pasos maximos de herramientas: {}", cfg.max_steps);
         eprintln!("  \x1b[1;36m3\x1b[0m  Max tokens por respuesta: {} (0 = sin limite)", cfg.max_tokens);
-        eprintln!("  \x1b[1;36m4\x1b[0m  Cargar la ultima configuracion usada para este modelo");
-        eprintln!("  \x1b[1;36m5\x1b[0m  Empezar con la configuracion actual");
-        let Some(o) = crate::menu::read_line("Opcion [5]: ") else { return cfg };
+        eprintln!(
+            "  \x1b[1;36m4\x1b[0m  Muestreo: temp {:.2} · top_p {:.2} · top_k {} · repeat {:.2} · mirostat {}",
+            s.temperature, s.top_p, s.top_k, s.repeat_penalty, s.mirostat
+        );
+        eprintln!("  \x1b[1;36m5\x1b[0m  Cargar la ultima configuracion usada para este modelo");
+        eprintln!("  \x1b[1;36m6\x1b[0m  Empezar con la configuracion actual");
+        let Some(o) = crate::menu::read_line("Opcion [6]: ") else { return cfg };
         let t = o.trim();
         match t {
             "1" => {
                 let v = crate::menu::read_line("Contexto en tokens: ").unwrap_or_default();
                 if let Ok(n) = v.trim().parse::<usize>() {
-                    if n > 0 { cfg.ctx = n; conf.set_agent_cfg(model, &cfg).ok(); }
+                    if n > 0 {
+                        cfg.ctx = n;
+                        conf.set_agent_cfg(model, &cfg).ok();
+                    }
                 }
             }
             "2" => {
                 let v = crate::menu::read_line("Pasos maximos de herramientas: ").unwrap_or_default();
                 if let Ok(n) = v.trim().parse::<usize>() {
-                    if n > 0 { cfg.max_steps = n; conf.set_agent_cfg(model, &cfg).ok(); }
+                    if n > 0 {
+                        cfg.max_steps = n;
+                        conf.set_agent_cfg(model, &cfg).ok();
+                    }
                 }
             }
             "3" => {
@@ -85,6 +96,75 @@ pub fn pre_chat_cfg(model: &str, mut cfg: crate::config::AgentCfg, saved: Option
                 }
             }
             "4" => {
+                let mut s = cfg.sampler.clone().unwrap_or_else(|| crate::ollama::default_sampler(model));
+                loop {
+                    eprintln!("\n\x1b[1mParametros de muestreo\x1b[0m:");
+                    eprintln!("  \x1b[1;36m1\x1b[0m  temperature: {:.2}", s.temperature);
+                    eprintln!("  \x1b[1;36m2\x1b[0m  top_p: {:.2}", s.top_p);
+                    eprintln!("  \x1b[1;36m3\x1b[0m  top_k: {}", s.top_k);
+                    eprintln!("  \x1b[1;36m4\x1b[0m  min_p: {:.2}", s.min_p);
+                    eprintln!("  \x1b[1;36m5\x1b[0m  repeat_penalty: {:.2}", s.repeat_penalty);
+                    eprintln!("  \x1b[1;36m6\x1b[0m  repeat_last_n: {}", s.repeat_last_n);
+                    eprintln!("  \x1b[1;36m7\x1b[0m  mirostat: {} (0 off, 1 v1, 2 v2)", s.mirostat);
+                    eprintln!("  \x1b[1;36m8\x1b[0m  seed: {}", if s.seed == 0 { "aleatoria".to_string() } else { s.seed.to_string() });
+                    eprintln!("  \x1b[1;36m9\x1b[0m  Volver");
+                    let Some(o) = crate::menu::read_line("Opcion [9]: ") else { return cfg };
+                    match o.trim() {
+                        "1" => {
+                            let v = crate::menu::read_line("temperature (0 = avido): ").unwrap_or_default();
+                            if let Ok(x) = v.trim().parse::<f32>() {
+                                s.temperature = x.max(0.0);
+                            }
+                        }
+                        "2" => {
+                            let v = crate::menu::read_line("top_p (0-1): ").unwrap_or_default();
+                            if let Ok(x) = v.trim().parse::<f32>() {
+                                s.top_p = x.clamp(0.0, 1.0);
+                            }
+                        }
+                        "3" => {
+                            let v = crate::menu::read_line("top_k (0 = sin limite): ").unwrap_or_default();
+                            if let Ok(x) = v.trim().parse::<usize>() {
+                                s.top_k = x;
+                            }
+                        }
+                        "4" => {
+                            let v = crate::menu::read_line("min_p (0-1): ").unwrap_or_default();
+                            if let Ok(x) = v.trim().parse::<f32>() {
+                                s.min_p = x.clamp(0.0, 1.0);
+                            }
+                        }
+                        "5" => {
+                            let v = crate::menu::read_line("repeat_penalty (1 = sin penalizacion): ").unwrap_or_default();
+                            if let Ok(x) = v.trim().parse::<f32>() {
+                                s.repeat_penalty = x.max(0.0);
+                            }
+                        }
+                        "6" => {
+                            let v = crate::menu::read_line("repeat_last_n tokens (0 = desactivar): ").unwrap_or_default();
+                            if let Ok(x) = v.trim().parse::<usize>() {
+                                s.repeat_last_n = x;
+                            }
+                        }
+                        "7" => {
+                            let v = crate::menu::read_line("mirostat (0 off, 1 v1, 2 v2): ").unwrap_or_default();
+                            if let Ok(x) = v.trim().parse::<u8>() {
+                                s.mirostat = x.min(2);
+                            }
+                        }
+                        "8" => {
+                            let v = crate::menu::read_line("seed (0 = aleatoria): ").unwrap_or_default();
+                            if let Ok(x) = v.trim().parse::<u64>() {
+                                s.seed = x;
+                            }
+                        }
+                        _ => break,
+                    }
+                    cfg.sampler = Some(s.clone());
+                    conf.set_agent_cfg(model, &cfg).ok();
+                }
+            }
+            "5" => {
                 if let Some(s) = &saved { cfg = s.clone(); } else { eprintln!("\x1b[33m(no hay configuracion guardada para este modelo)\x1b[0m"); }
             }
             _ => return cfg,

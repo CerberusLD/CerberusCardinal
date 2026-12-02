@@ -108,9 +108,25 @@ familia de modelo** (contexto y pasos maximos de herramientas):
 | `qwen3.5:2b` | 8192 | 30 |
 | otros | 8192 | 40 |
 
-En el paso inicial del chat (terminal interactiva) puedes **cambiar** el contexto, los pasos o los
-max tokens del modelo, o **cargar la ultima configuracion usada** para ese modelo; los ajustes quedan
-guardados por modelo.
+En el paso inicial del chat (terminal interactiva) puedes **cambiar** el contexto, los pasos, los
+max tokens o los **parametros de muestreo** (temperatura, `top_p`, `top_k`, `min_p`,
+`repeat_penalty`, `repeat_last_n`, `mirostat` y `seed`), o **cargar la ultima configuracion
+usada** para ese modelo; los ajustes quedan guardados por modelo.
+
+Desde la terminal tambien puedes verla o cambiarla sin abrir el chat:
+
+```bash
+cardinal config <modelo>                     # ver la configuracion guardada
+cardinal config <modelo> --num-ctx 4096 --num-predict 768 \
+  --temp 0.55 --top-p 0.85 --top-k 30 --repeat-penalty 1.15 --repeat-last-n 128 --mirostat 0
+```
+
+Opciones: `--num-ctx` (alias `-c`), `--num-predict` (alias `-n`), `--temp`, `--top-p`,
+`--top-k`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`,
+`--frequency-penalty`, `--mirostat 0|1|2`, `--mirostat-tau`, `--mirostat-eta`,
+`--mirostat-m`, `--seed` y `--max-steps`. Al cargar un modelo la precedencia es:
+valores por defecto → Modelfile de Ollama → configuracion guardada del modelo →
+opciones de la linea de comandos.
 
 El formato de llamada a herramientas se adapta al modelo: `<tool_call>{json}` de
 Qwen/Hermes, o `<ifm|tool_calls>` de K2-Horizon. Los modelos de 3–4B o más siguen
@@ -126,10 +142,11 @@ cardinal run ./modelo.gguf -p "..."             # cualquier archivo GGUF
 cardinal serve qwen3:1.7b-q4_K_M --port 11435   # servidor Ollama + OpenAI
 cardinal bench qwen3:1.7b-q4_K_M --pp 192 --tg 64
 cardinal info gemma3:1b                         # metadatos y si está soportado
+cardinal config gemma3:1b --num-ctx 4096 --temp 0.55 --top-p 0.85 --top-k 30
 ```
 
-Opciones: `--no-gpu` (solo CPU), `--gpu-frac F` (fracción máxima de FFN/logits en la GPU), `-t` hilos, `-c` contexto, `-n` máx. tokens, `--temp --top-k --top-p --min-p
---repeat-penalty --seed`, `-s` sistema, `--draft N`/`--no-spec` (especulativo),
+Opciones: `--no-gpu` (solo CPU), `--gpu-frac F` (fracción máxima de FFN/logits en la GPU), `-t` hilos, `-c`/`--num-ctx` contexto, `-n`/`--num-predict` máx. tokens, `--temp --top-k --top-p --min-p
+--repeat-penalty --repeat-last-n --mirostat 0|1|2 --seed`, `-s` sistema, `--draft N`/`--no-spec` (especulativo),
 `--mlock`, `--prefault`. Los parámetros del Modelfile de Ollama (temperatura, stops…)
 se aplican automáticamente.
 
